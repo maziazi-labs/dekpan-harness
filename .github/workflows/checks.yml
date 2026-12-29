@@ -1,0 +1,35 @@
+name: Harness checks
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: dekpan-harness
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: dekpan-harness
+          persist-credentials: false
+      - name: Check out the pinned PLE kit
+        uses: actions/checkout@v6
+        with:
+          repository: google-research/ple
+          ref: 40357c967e22240509792623c54ffd4a61e044d3
+          path: ple
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.9"
+          python-version: "3.12"
+          enable-cache: false
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked python tools/validate_ple_repo.py
+      - run: uv run --locked pytest -v

@@ -1,0 +1,792 @@
+"""Standalone task dataplane helper deployed with base64.
+
+The helper only reads task inputs and writes its artifacts below
+``/tmp/_ple_tools`` by default. Every text section is bounded so the digest can
+be passed to a model without a token budget surprise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import threading
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+TOOLS_DIR = Path("/tmp/_ple_tools")
+PARSE_TIMEOUT_SEC = 10.0
+
+MAX_STDOUT_BYTES = 60 * 1024
+MAX_INVENTORY_BYTES = 10 * 1024
+MAX_RULES_BYTES = 20 * 1024
+MAX_TABLES_BYTES = 20 * 1024
+MAX_CAD_BYTES = 10 * 1024
+MAX_CONFLICTS_BYTES = 20 * 1024
+MAX_TABLE_ROWS = 50
+MAX_TABLE_COLS = 20
+
+MAX_CELL_CHARS = 200
+MAX_RULE_CHARS = 300
+MAX_RULES_PER_FILE = 200
+MAX_TABLES_PER_FILE = 20
+MAX_CAD_TEXTS = 40
+MAX_CAD_NAMES = 30
+MAX_CAD_KEYS = 100
+MAX_WARNINGS = 50
+MAX_WARNING_CHARS = 300
+MAX_TEXT_BYTES = 4 * 1024 * 1024
+MAX_XML_BYTES = 32 * 1024 * 1024
+MAX_SCAN_BYTES = 16 * 1024 * 1024
+
+NEEDS_VISUAL_INSPECTION = "NEEDS_VISUAL_INSPECTION"
+
+TEXT_SUFFIXES = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".markdown",
+        ".rst",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".xml",
+        ".html",
+        ".htm",
+        ".py",
+        ".log",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".toml",
+        ".sql",
+        ".sh",
+        ".tex",
+    }
+)
+TEXT_NAMES = frozenset({"readme", "license", "makefile", "dockerfile"})
+KIND_BY_SUFFIX = {
+    ".docx": "docx",
+    ".xlsx": "xlsx",
+    ".pdf": "pdf",
+    ".dxf": "dxf",
+    ".ifc": "ifc",
+}
+
+
+@dataclass
+class Parsed:
+    status: str = "ok"
+    rules: list[dict[str, str]] = field(default_factory=list)
+    tables: list[dict[str, Any]] = field(default_factory=list)
+    cad: list[dict[str, Any]] = field(default_factory=list)
+    flags: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+class _BoundedList:
+    """A list whose compact JSON serialization never exceeds a byte limit."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.items: list[Any] = []
+        self.size = 2
+        self.dropped = 0
+
+    def add(self, item: Any) -> bool:
+        size = len(_dumps(item).encode("utf-8")) + (1 if self.items else 0)
+        if self.size + size > self.limit:
+            self.dropped += 1
+            return False
+        self.items.append(item)
+        self.size += size
+        return True
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _clip_text(text: str, limit: int) -> str:
+    return text[:limit] if len(text) > limit else text
+
+
+def _short(exc: BaseException) -> str:
+    message = _clip_text(" ".join(str(exc).split()), 180)
+    return message or type(exc).__name__
+
+
+def _warn(warnings: list[str], message: str) -> None:
+    if len(warnings) >= MAX_WARNINGS:
+        return
+    text = _clip_text(" ".join(str(message).split()), MAX_WARNING_CHARS)
+    if text:
+        warnings.append(text)
+
+
+def _add_rule(parsed: Parsed, rel: str, text: str) -> None:
+    text = " ".join(text.split())
+    if not text or len(parsed.rules) >= MAX_RULES_PER_FILE:
+        return
+    parsed.rules.append({"source": rel, "text": _clip_text(text, MAX_RULE_CHARS)})
+
+
+def _add_flag(parsed: Parsed, flag: str) -> None:
+    if flag not in parsed.flags:
+        parsed.flags.append(flag)
+
+
+def _read_capped(path: Path, limit: int) -> tuple[bytes, bool]:
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    return data[:limit], len(data) > limit
+
+
+def _zip_entry(archive: zipfile.ZipFile, name: str) -> bytes | None:
+    try:
+        info = archive.getinfo(name)
+    except KeyError:
+        return None
+    if info.file_size > MAX_XML_BYTES:
+        raise ValueError(f"{name} exceeds the XML size limit")
+    return archive.read(info)
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _children(element: ET.Element, name: str) -> list[ET.Element]:
+    return [child for child in element if _local(child.tag) == name]
+
+
+def _text_of(element: ET.Element) -> str:
+    return "".join(
+        node.text or "" for node in element.iter() if _local(node.tag) == "t"
+    )
+
+
+def _docx_table(table: ET.Element) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for row in _children(table, "tr"):
+        if len(rows) >= MAX_TABLE_ROWS:
+            break
+        cells = [
+            _clip_text(" ".join(_text_of(cell).split()), MAX_CELL_CHARS)
+            for cell in _children(row, "tc")[:MAX_TABLE_COLS]
+        ]
+        if cells:
+            rows.append(cells)
+    return rows
+
+
+def _parse_docx(path: Path, rel: str) -> Parsed:
+    parsed = Parsed()
+    with zipfile.ZipFile(path) as archive:
+        data = _zip_entry(archive, "word/document.xml")
+    if data is None:
+        raise ValueError("missing word/document.xml")
+    root = ET.fromstring(data)
+    body = next((child for child in root if _local(child.tag) == "body"), root)
+
+    def walk(node: ET.Element) -> None:
+        for child in node:
+            tag = _local(child.tag)
+            if tag == "tbl":
+                rows = _docx_table(child)
+                if rows and len(parsed.tables) < MAX_TABLES_PER_FILE:
+                    name = f"table_{len(parsed.tables) + 1}"
+                    parsed.tables.append({"source": rel, "name": name, "rows": rows})
+            elif tag == "p":
+                _add_rule(parsed, rel, _text_of(child))
+            else:
+                walk(child)
+
+    walk(body)
+    return parsed
+
+
+def _xlsx_shared_strings(archive: zipfile.ZipFile) -> list[str]:
+    data = _zip_entry(archive, "xl/sharedStrings.xml")
+    if data is None:
+        return []
+    root = ET.fromstring(data)
+    return [_text_of(item) for item in root if _local(item.tag) == "si"]
+
+
+def _xlsx_sheets(archive: zipfile.ZipFile) -> list[tuple[str, str]]:
+    rels: dict[str, str] = {}
+    rel_data = _zip_entry(archive, "xl/_rels/workbook.xml.rels")
+    if rel_data is not None:
+        for rel in ET.fromstring(rel_data):
+            if _local(rel.tag) != "Relationship":
+                continue
+            rid = rel.attrib.get("Id")
+            target = rel.attrib.get("Target")
+            if not rid or not target:
+                continue
+            target = target.lstrip("/")
+            rels[rid] = target if target.startswith("xl/") else f"xl/{target}"
+    sheets: list[tuple[str, str]] = []
+    workbook = _zip_entry(archive, "xl/workbook.xml")
+    if workbook is not None:
+        for element in ET.fromstring(workbook).iter():
+            if _local(element.tag) != "sheet":
+                continue
+            name = element.attrib.get("name") or f"sheet{len(sheets) + 1}"
+            rel_id = next(
+                (
+                    value
+                    for key, value in element.attrib.items()
+                    if key == "r:id" or key.endswith("}id")
+                ),
+                None,
+            )
+            target = rels.get(rel_id) if rel_id else None
+            if target is None:
+                target = f"xl/worksheets/sheet{len(sheets) + 1}.xml"
+            sheets.append((name, target))
+    if not sheets:
+        for name in sorted(archive.namelist()):
+            if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", name):
+                sheets.append((Path(name).stem, name))
+    return sheets
+
+
+def _col_index(ref: str) -> int:
+    letters = ""
+    for char in ref:
+        if not char.isalpha():
+            break
+        letters += char.upper()
+    if not letters:
+        return -1
+    value = 0
+    for char in letters:
+        value = value * 26 + (ord(char) - 64)
+    return value - 1
+
+
+def _xlsx_cell(cell: ET.Element, shared: list[str]) -> str:
+    cell_type = cell.attrib.get("t", "n")
+    if cell_type == "inlineStr":
+        return _clip_text(_text_of(cell), MAX_CELL_CHARS)
+    value = next((node.text or "" for node in cell if _local(node.tag) == "v"), "")
+    if cell_type == "s":
+        if not value:
+            return ""
+        try:
+            text = shared[int(value)]
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f"bad shared string index {value!r}") from exc
+    elif cell_type == "b":
+        text = "TRUE" if value.strip() == "1" else "FALSE"
+    else:
+        text = value
+    return _clip_text(text, MAX_CELL_CHARS)
+
+
+def _xlsx_rows(root: ET.Element, shared: list[str]) -> list[list[str]]:
+    sheet_data = next(
+        (node for node in root.iter() if _local(node.tag) == "sheetData"), None
+    )
+    if sheet_data is None:
+        return []
+    rows: list[list[str]] = []
+    for row in sheet_data:
+        if _local(row.tag) != "row":
+            continue
+        if len(rows) >= MAX_TABLE_ROWS:
+            break
+        values: dict[int, str] = {}
+        auto_col = 0
+        for cell in _children(row, "c"):
+            col = _col_index(cell.attrib.get("r", ""))
+            if col < 0:
+                col = auto_col
+            auto_col = col + 1
+            if col >= MAX_TABLE_COLS:
+                break
+            values[col] = _xlsx_cell(cell, shared)
+        if values:
+            width = min(max(values) + 1, MAX_TABLE_COLS)
+            rows.append([values.get(index, "") for index in range(width)])
+    return rows
+
+
+def _parse_xlsx_zip(path: Path, rel: str) -> Parsed:
+    parsed = Parsed()
+    with zipfile.ZipFile(path) as archive:
+        shared = _xlsx_shared_strings(archive)
+        sheets = _xlsx_sheets(archive)
+        for name, target in sheets:
+            if len(parsed.tables) >= MAX_TABLES_PER_FILE:
+                break
+            data = _zip_entry(archive, target)
+            if data is None:
+                parsed.warnings.append(f"{rel}: missing worksheet {target}")
+                continue
+            rows = _xlsx_rows(ET.fromstring(data), shared)
+            if rows:
+                parsed.tables.append({"source": rel, "name": name, "rows": rows})
+    return parsed
+
+
+def _xlsx_optional_openpyxl(path: Path, rel: str) -> Parsed | None:
+    try:
+        import openpyxl
+    except ImportError:
+        return None
+    parsed = Parsed()
+    book = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+    try:
+        for sheet in book.worksheets[:MAX_TABLES_PER_FILE]:
+            rows: list[list[str]] = []
+            for raw_row in sheet.iter_rows(
+                max_row=MAX_TABLE_ROWS,
+                max_col=MAX_TABLE_COLS,
+                values_only=True,
+            ):
+                row = [
+                    _clip_text("" if value is None else str(value), MAX_CELL_CHARS)
+                    for value in raw_row
+                ]
+                if any(row):
+                    rows.append(row)
+            if rows:
+                parsed.tables.append({"source": rel, "name": sheet.title, "rows": rows})
+    finally:
+        book.close()
+    return parsed
+
+
+def _parse_xlsx(path: Path, rel: str) -> Parsed:
+    try:
+        return _parse_xlsx_zip(path, rel)
+    except Exception as exc:  # optional openpyxl fallback for zip parsing quirks
+        fallback = _xlsx_optional_openpyxl(path, rel)
+        if fallback is None:
+            raise
+        fallback.warnings.append(
+            f"{rel}: zip/XML parse failed, used optional openpyxl: {_short(exc)}"
+        )
+        return fallback
+
+
+def _pdf_pages(path: Path) -> list[str] | None:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        PdfReader = None
+    if PdfReader is not None:
+        reader = PdfReader(str(path))
+        return [page.extract_text() or "" for page in reader.pages]
+    try:
+        import pymupdf
+    except ImportError:
+        try:
+            import fitz as pymupdf
+        except ImportError:
+            return None
+    document = pymupdf.open(str(path))
+    try:
+        return [page.get_text("text") or "" for page in document]
+    finally:
+        document.close()
+
+
+def _parse_pdf(path: Path, rel: str) -> Parsed:
+    parsed = Parsed()
+    pages: list[str] | None = None
+    try:
+        pages = _pdf_pages(path)
+    except Exception as exc:  # noqa: BLE001 - optional parsers raise library-specific errors
+        parsed.warnings.append(f"{rel}: optional PDF parser failed: {_short(exc)}")
+    if pages is None:
+        data, truncated = _read_capped(path, MAX_SCAN_BYTES)
+        if not data.lstrip().startswith(b"%PDF-"):
+            raise ValueError("missing %PDF header")
+        if truncated:
+            parsed.warnings.append(f"{rel}: PDF byte scan truncated")
+        if re.search(rb"/Subtype\s*/Image\b", data):
+            _add_flag(parsed, NEEDS_VISUAL_INSPECTION)
+        parsed.warnings.append(
+            f"{rel}: optional PDF parser unavailable; used byte scan"
+        )
+        return parsed
+    for text in pages:
+        if not text.strip():
+            _add_flag(parsed, NEEDS_VISUAL_INSPECTION)
+            continue
+        for line in text.splitlines():
+            _add_rule(parsed, rel, line)
+    return parsed
+
+
+def _parse_dxf(path: Path, rel: str) -> Parsed:
+    parsed = Parsed()
+    data, _ = _read_capped(path, MAX_TEXT_BYTES)
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines or len(lines) % 2:
+        raise ValueError("truncated DXF group codes")
+    pairs: list[tuple[int, str]] = []
+    for index in range(0, len(lines), 2):
+        try:
+            code = int(lines[index].strip())
+        except ValueError as exc:
+            raise ValueError(f"bad DXF group code on line {index + 1}") from exc
+        pairs.append((code, lines[index + 1].strip()))
+    layers: set[str] = set()
+    entities: Counter[str] = Counter()
+    texts: list[str] = []
+    section = ""
+    table_entity = ""
+    current_entity = ""
+    expect_section_name = False
+    saw_section = False
+    saw_eof = False
+    for code, value in pairs:
+        if code == 0 and value == "SECTION":
+            saw_section = True
+            expect_section_name = True
+            current_entity = ""
+            continue
+        if expect_section_name and code == 2:
+            section = value
+            expect_section_name = False
+            continue
+        if code == 0 and value == "ENDSEC":
+            section = ""
+            current_entity = ""
+            continue
+        if code == 0 and value == "EOF":
+            saw_eof = True
+            break
+        if section == "TABLES":
+            if code == 0:
+                table_entity = value
+            elif code == 2 and table_entity == "LAYER" and value:
+                layers.add(value)
+        elif section == "ENTITIES":
+            if code == 0:
+                current_entity = value
+                entities[value] += 1
+            elif code == 8 and value:
+                layers.add(value)
+            elif (
+                code == 1
+                and value
+                and current_entity in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"}
+                and len(texts) < MAX_CAD_TEXTS
+            ):
+                texts.append(_clip_text(" ".join(value.split()), MAX_CELL_CHARS))
+    if not saw_section or not saw_eof:
+        raise ValueError("incomplete DXF structure")
+    entry: dict[str, Any] = {
+        "source": rel,
+        "format": "dxf",
+        "layers": sorted(layers)[:MAX_CAD_KEYS],
+        "entities": dict(sorted(entities.items())[:MAX_CAD_KEYS]),
+    }
+    if texts:
+        entry["texts"] = texts
+    parsed.cad.append(entry)
+    return parsed
+
+
+def _step_statements(text: str) -> list[str]:
+    statements: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "'":
+            current.append(char)
+            if in_quotes and index + 1 < len(text) and text[index + 1] == "'":
+                current.append("'")
+                index += 2
+                continue
+            in_quotes = not in_quotes
+        elif char == ";" and not in_quotes:
+            statement = "".join(current).strip()
+            if statement:
+                statements.append(statement)
+            current = []
+        else:
+            current.append(char)
+        index += 1
+    if in_quotes:
+        raise ValueError("unterminated IFC string")
+    tail = "".join(current).strip()
+    if tail:
+        raise ValueError("unterminated IFC statement")
+    return statements
+
+
+def _is_guid(value: str) -> bool:
+    return len(value) == 22 and all(char.isalnum() or char in "_$" for char in value)
+
+
+def _parse_ifc(path: Path, rel: str) -> Parsed:
+    parsed = Parsed()
+    data, _ = _read_capped(path, MAX_TEXT_BYTES)
+    text = data.decode("utf-8", errors="replace")
+    if not text.lstrip().startswith("ISO-10303-21;"):
+        raise ValueError("missing ISO-10303-21 header")
+    schema_match = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", text)
+    schema = schema_match.group(1) if schema_match else ""
+    data_match = re.search(r"\bDATA\s*;(.*?)\bENDSEC\s*;", text, re.DOTALL)
+    if data_match is None:
+        raise ValueError("missing DATA section")
+    body = re.sub(r"/\*.*?\*/", "", data_match.group(1), flags=re.DOTALL)
+    entities: Counter[str] = Counter()
+    names: list[str] = []
+    for statement in _step_statements(body):
+        match = re.match(
+            r"^#\d+\s*=\s*([A-Za-z0-9_]+)\s*\((.*)\)\s*$", statement, re.DOTALL
+        )
+        if match is None:
+            raise ValueError(f"malformed IFC entity: {statement[:40]}")
+        entities[match.group(1).upper()] += 1
+        for raw in re.findall(r"'((?:[^']|'')*)'", match.group(2)):
+            value = raw.replace("''", "'")
+            if not _is_guid(value) and len(names) < MAX_CAD_NAMES:
+                names.append(_clip_text(value, MAX_CELL_CHARS))
+    if not entities:
+        raise ValueError("no IFC entities")
+    parsed.cad.append(
+        {
+            "source": rel,
+            "format": "ifc",
+            "schema": schema,
+            "entities": dict(sorted(entities.items())[:MAX_CAD_KEYS]),
+            "names": names,
+        }
+    )
+    return parsed
+
+
+def _parse_text(path: Path, rel: str) -> Parsed:
+    parsed = Parsed()
+    data, truncated = _read_capped(path, MAX_TEXT_BYTES)
+    if truncated:
+        parsed.warnings.append(f"{rel}: text truncated at {MAX_TEXT_BYTES} bytes")
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        _add_rule(parsed, rel, line)
+    return parsed
+
+
+def _parse_file(path: Path, rel: str, kind: str) -> Parsed:
+    if kind == "docx":
+        return _parse_docx(path, rel)
+    if kind == "xlsx":
+        return _parse_xlsx(path, rel)
+    if kind == "pdf":
+        return _parse_pdf(path, rel)
+    if kind == "dxf":
+        return _parse_dxf(path, rel)
+    if kind == "ifc":
+        return _parse_ifc(path, rel)
+    return _parse_text(path, rel)
+
+
+def _parse_with_timeout(path: Path, rel: str, kind: str, timeout: float) -> Parsed:
+    box: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            box["parsed"] = _parse_file(path, rel, kind)
+        except Exception as exc:  # noqa: BLE001 - never let one file abort the digest
+            box["error"] = exc
+
+    worker = threading.Thread(target=target, name=f"ple-parse-{rel}", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        return Parsed(
+            status="timeout",
+            warnings=[f"{rel}: parse timeout after {timeout:g}s"],
+        )
+    error = box.get("error")
+    if error is not None:
+        return Parsed(
+            status="error",
+            warnings=[f"{rel}: corrupt {kind}: {_short(error)}"],
+        )
+    return box.get("parsed", Parsed(status="error", warnings=[f"{rel}: no result"]))
+
+
+def _kind_for(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in KIND_BY_SUFFIX:
+        return KIND_BY_SUFFIX[suffix]
+    if suffix in TEXT_SUFFIXES or path.name.lower() in TEXT_NAMES:
+        return "text"
+    return "other"
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _write_json(path: Path, value: Any) -> None:
+    path.write_bytes((_dumps(value) + "\n").encode("utf-8"))
+
+
+def _fit_stdout(full: dict[str, Any]) -> dict[str, Any]:
+    view = {
+        key: list(value) if isinstance(value, list) else value
+        for key, value in full.items()
+    }
+    limit = MAX_STDOUT_BYTES - 1
+    sections = ("conflicts", "cad", "tables", "rules", "inventory")
+    while len(_dumps(view).encode("utf-8")) > limit:
+        candidates = [name for name in sections if view.get(name)]
+        if candidates:
+            target = max(
+                candidates,
+                key=lambda name: len(_dumps(view[name]).encode("utf-8")),
+            )
+            view[target].pop()
+            continue
+        if view.get("warnings"):
+            view["warnings"].pop()
+            continue
+        break
+    return view
+
+
+def digest(
+    source: str | os.PathLike[str],
+    tools_dir: str | os.PathLike[str] = TOOLS_DIR,
+    timeout: float = PARSE_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    root = Path(source)
+    if not root.is_dir():
+        raise ValueError(f"source is not a directory: {root}")
+    tools = Path(tools_dir)
+    tools_resolved = tools.resolve()
+    inventory = _BoundedList(MAX_INVENTORY_BYTES)
+    rules = _BoundedList(MAX_RULES_BYTES)
+    tables = _BoundedList(MAX_TABLES_BYTES)
+    cad = _BoundedList(MAX_CAD_BYTES)
+    conflicts = _BoundedList(MAX_CONFLICTS_BYTES)
+    warnings: list[str] = []
+    hashes: dict[str, str] = {}
+
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            name for name in dirnames if not (Path(dirpath) / name).is_symlink()
+        )
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.resolve().is_relative_to(tools_resolved):
+                continue
+            files.append(path)
+    files.sort(key=lambda path: path.relative_to(root).as_posix())
+
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        kind = _kind_for(path)
+        try:
+            size = path.stat().st_size
+            sha256 = _sha256_file(path)
+        except OSError as exc:
+            _warn(warnings, f"{rel}: unreadable: {_short(exc)}")
+            inventory.add(
+                {
+                    "path": rel,
+                    "kind": kind,
+                    "status": "error",
+                }
+            )
+            continue
+        hashes[rel] = sha256
+        entry: dict[str, Any] = {
+            "path": rel,
+            "size": size,
+            "sha256": sha256,
+            "kind": kind,
+            "status": "ok",
+        }
+        if kind == "other":
+            entry["status"] = "unsupported"
+            inventory.add(entry)
+            continue
+        parsed = _parse_with_timeout(path, rel, kind, timeout)
+        for message in parsed.warnings:
+            _warn(warnings, message)
+        entry["status"] = parsed.status
+        if parsed.flags:
+            entry["flags"] = parsed.flags
+        inventory.add(entry)
+        for rule in parsed.rules:
+            rules.add(rule)
+        for table in parsed.tables:
+            tables.add(table)
+        for item in parsed.cad:
+            cad.add(item)
+
+    sections = (
+        ("inventory", inventory),
+        ("rules", rules),
+        ("tables", tables),
+        ("cad", cad),
+        ("conflicts", conflicts),
+    )
+    for name, section in sections:
+        if section.dropped:
+            _warn(warnings, f"{name} truncated at {section.limit} bytes")
+
+    full = {
+        "root": str(root),
+        "inventory": inventory.items,
+        "rules": rules.items,
+        "tables": tables.items,
+        "cad": cad.items,
+        "conflicts": conflicts.items,
+        "warnings": warnings,
+    }
+    tools.mkdir(parents=True, exist_ok=True)
+    _write_json(tools / "initial_hashes.json", hashes)
+    _write_json(tools / "digest_full.json", full)
+    return _fit_stdout(full)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    digest_command = commands.add_parser("digest", help="inventory a directory")
+    digest_command.add_argument("source")
+    digest_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
+    args = parser.parse_args(argv)
+    try:
+        view = digest(args.source, args.tools_dir)
+    except (OSError, ValueError) as exc:
+        print(f"ple_dataplane: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.buffer.write((_dumps(view) + "\n").encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

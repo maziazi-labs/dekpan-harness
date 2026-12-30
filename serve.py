@@ -39,7 +39,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Self
+from typing import Any, NamedTuple, Self
 from urllib.parse import urlsplit, urlunsplit
 
 import taskbridge
@@ -108,6 +108,16 @@ MEMO_EFFORT_ENV = "MEMO_REASONING_EFFORT"
 DESIGN_EFFORT_ENV = "DESIGN_REASONING_EFFORT"
 # Request ceiling on the loopback relay
 MAX_MODEL_BODY = 32 << 20
+# Global token brakes on the session ledger: exploration stops at the soft cap
+# and every new call is rejected at the hard cap
+EXPLORATION_TOKEN_CAP = 55_000_000
+HARD_TOKEN_CAP = 88_000_000
+# Conservative reservation for one attempt: prompt bytes per token and the
+# output budget assumed when the request names none
+CHARS_PER_TOKEN = 4
+DEFAULT_OUTPUT_RESERVE = 32_768
+# Longest wait for delivering reported usage to the session before replying
+USAGE_DELIVERY_TIMEOUT_SEC = 30
 # Fields that must never reach an upstream model endpoint
 NON_ANTHROPIC_STRIP = (
     "thinkingBudget",
@@ -401,6 +411,146 @@ def _endpoint(base: str, suffix: str) -> str | None:
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
+class Usage(NamedTuple):
+    """Tokens one attempt reported; cached prompt tokens are already counted."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+
+
+def _int_field(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _openai_usage(usage: Any) -> Usage | None:
+    """Reads an OpenAI usage object; cached and reasoning tokens are subsets."""
+    if not isinstance(usage, dict):
+        return None
+    prompt = _int_field(usage.get("prompt_tokens", usage.get("input_tokens")))
+    completion = _int_field(usage.get("completion_tokens", usage.get("output_tokens")))
+    if prompt + completion <= 0:
+        return None
+    details = usage.get("prompt_tokens_details")
+    cached = (
+        _int_field(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    )
+    return Usage(prompt, completion, cached)
+
+
+def _anthropic_usage(usage: Any) -> Usage | None:
+    """Reads an Anthropic usage object, which lists cache tokens separately."""
+    if not isinstance(usage, dict):
+        return None
+    read = _int_field(usage.get("cache_read_input_tokens"))
+    created = _int_field(usage.get("cache_creation_input_tokens"))
+    prompt = _int_field(usage.get("input_tokens")) + read + created
+    output = _int_field(usage.get("output_tokens"))
+    if prompt + output <= 0:
+        return None
+    return Usage(prompt, output, read)
+
+
+def _usage_from_body(body: bytes, content_type: str, wire: str) -> Usage | None:
+    """Extracts the usage an attempt reported, or `None` when it reported none."""
+    parse = _anthropic_usage if wire == "anthropic" else _openai_usage
+    raw: list[Any] = []
+    if "text/event-stream" in content_type.lower():
+        for line in body.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith(b"data:"):
+                continue
+            data = stripped[5:].strip()
+            if data == b"[DONE]":
+                continue
+            try:
+                event = json.loads(data)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            raw.append(event.get("usage"))
+            message = event.get("message")
+            if isinstance(message, dict):
+                raw.append(message.get("usage"))
+    else:
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            return None
+        if isinstance(parsed, dict):
+            raw.append(parsed.get("usage"))
+    best: Usage | None = None
+    for item in raw:
+        current = parse(item)
+        if current is None:
+            continue
+        best = (
+            current
+            if best is None
+            else Usage(*(max(a, b) for a, b in zip(best, current)))
+        )
+    return best
+
+
+def _estimate(encoded: bytes, payload: dict[str, Any], limit: int | None) -> int:
+    """Returns a conservative token reservation for one upstream attempt."""
+    output = payload.get("max_completion_tokens", payload.get("max_tokens"))
+    if not isinstance(output, int) or isinstance(output, bool) or output <= 0:
+        output = limit or DEFAULT_OUTPUT_RESERVE
+    return len(encoded) // CHARS_PER_TOKEN + 1 + output
+
+
+class TokenLedger:
+    """One session ledger shared by main, side, retry and repair calls.
+
+    Spend is reserved before an upstream connection opens, so overlapping calls
+    cannot oversubscribe a cap, and missing usage keeps the reservation as
+    charged. Exploration stops at `EXPLORATION_TOKEN_CAP`; switching
+    `exploration` off keeps the repair path open until `HARD_TOKEN_CAP` rejects
+    every new call.
+    """
+
+    def __init__(self, session: Any = None):
+        self.session = session
+        self.exploration = True
+        self.spent = 0
+        self.reserved = 0
+        self.reported = 0
+        self._lock = threading.Lock()
+
+    @property
+    def total(self) -> int:
+        with self._lock:
+            return self.spent + self.reserved
+
+    def reserve(self, estimate: int) -> str | None:
+        """Reserves `estimate` tokens for one attempt.
+
+        Returns:
+          The cap that rejects the call (`"hard"` or `"exploration"`), or
+          `None` when the attempt may open an upstream connection.
+        """
+        with self._lock:
+            committed = self.spent + self.reserved
+            if committed >= HARD_TOKEN_CAP:
+                return "hard"
+            if self.exploration and committed >= EXPLORATION_TOKEN_CAP:
+                return "exploration"
+            self.reserved += estimate
+            return None
+
+    def settle(self, reserved: int, usage: Usage | None) -> None:
+        """Replaces a reservation with reported usage, or charges it when missing."""
+        with self._lock:
+            self.reserved -= reserved
+            if usage is None:
+                self.spent += reserved
+                return
+            self.spent += usage.input_tokens + usage.output_tokens
+            self.reported += 1
+
+
 class ModelRelay:
     """Loopback relay applying provider policy to main and auxiliary calls.
 
@@ -408,10 +558,12 @@ class ModelRelay:
     endpoints stay in this process. Both the OpenAI-compatible
     `/v1/chat/completions` route (Neon, custom and compression calls) and the
     Anthropic `/v1/messages` route (native Anthropic provider) are forwarded
-    after sanitizing the payload for the selected provider policy.
+    after sanitizing the payload for the selected provider policy. Each attempt
+    reserves spend on the session `ledger`, and reported usage is delivered to
+    the session as soon as the attempt completes.
     """
 
-    def __init__(self, profile: str | None = None):
+    def __init__(self, session: Any = None, profile: str | None = None):
         self.profile = normalize_profile(profile)
         self.model = os.environ["MODEL_NAME"]
         self.kind = provider_kind(self.model)
@@ -419,11 +571,15 @@ class ModelRelay:
         self.send_effort = os.environ.get("SEND_REASONING_EFFORT", "0") == "1"
         self.context_length = context_length(self.kind)
         self.max_output_tokens = max_output_tokens(self.kind)
+        self.ledger = TokenLedger(session)
         self.url = ""
         self._server: _ModelServer | None = None
         self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def __enter__(self) -> Self:
+        if self.ledger.session is not None:
+            self._loop = asyncio.get_running_loop()
         self._server = _ModelServer(("127.0.0.1", 0), self)
         host, port = self._server.server_address[:2]
         self.url = f"http://{host}:{port}"
@@ -444,6 +600,23 @@ class ModelRelay:
 
     def effort(self) -> str:
         return reasoning_effort(self.profile)
+
+    def report(self, usage: Usage) -> None:
+        """Delivers reported usage to the session before the reply is returned."""
+        session, loop = self.ledger.session, self._loop
+        if session is None or loop is None:
+            return
+        future = asyncio.run_coroutine_threadsafe(
+            session.usage(
+                self.model,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens,
+            ),
+            loop,
+        )
+        with contextlib.suppress(Exception):
+            future.result(timeout=USAGE_DELIVERY_TIMEOUT_SEC)
 
     def upstream(self, wire: str) -> tuple[str, str] | None:
         """Returns the upstream URL and key for a wire protocol, if configured."""
@@ -656,7 +829,7 @@ class _ModelHandler(BaseHTTPRequestHandler):
             encoded = json.dumps(outgoing, allow_nan=False).encode()
         except (ValueError, RecursionError):
             return self._error(400, "Invalid JSON")
-        self._forward(relay, wire, encoded)
+        self._forward(relay, wire, encoded, outgoing)
 
     def _authorized(self, token: str) -> bool:
         expected = token.encode("ascii")
@@ -774,7 +947,13 @@ class _ModelHandler(BaseHTTPRequestHandler):
         finally:
             upstream.close()
 
-    def _forward(self, relay: ModelRelay, wire: str, encoded: bytes) -> None:
+    def _forward(
+        self,
+        relay: ModelRelay,
+        wire: str,
+        encoded: bytes,
+        outgoing: dict[str, Any],
+    ) -> None:
         target = relay.upstream(wire)
         if target is None:
             return self._error(502, "Model upstream is not configured")
@@ -785,16 +964,25 @@ class _ModelHandler(BaseHTTPRequestHandler):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            estimate = _estimate(encoded, outgoing, relay.max_output_tokens)
+            blocked = relay.ledger.reserve(estimate)
+            if blocked is not None:
+                return self._error(403, f"Model {blocked} token cap reached")
             attempts += 1
             try:
                 status, content_type, body = self._attempt(
                     url, key, wire, encoded, remaining
                 )
             except _Rejected as rejected:
+                relay.ledger.settle(estimate, None)
                 return self._error(rejected.status, rejected.message)
             except _Incomplete:
-                pass
+                relay.ledger.settle(estimate, None)
             else:
+                usage = _usage_from_body(body, content_type, wire)
+                relay.ledger.settle(estimate, usage)
+                if usage is not None:
+                    relay.report(usage)
                 return self._send(status, content_type, body)
             if attempt >= len(RETRY_DELAYS):
                 break
@@ -1242,7 +1430,9 @@ async def solve(session: taskbridge.Session) -> str:
             (home / "cache" / "terminal-output").touch()
             query = home / "task.md"
             query.write_text(session.instruction)
-            with ModelRelay(os.environ.get(PROFILE_ENV, "MEMO")) as model_relay:
+            with ModelRelay(
+                session, os.environ.get(PROFILE_ENV, "MEMO")
+            ) as model_relay:
                 provider, model, model_env = model_provider(model_relay)
                 async with taskbridge.Relay(session) as relay:
                     # written as JSON, which is valid YAML, so serve.py does not need PyYAML
@@ -1301,7 +1491,8 @@ async def solve(session: taskbridge.Session) -> str:
     except (taskbridge.Cancelled, asyncio.CancelledError):
         cancelled = True
     tokens = events.result.get("tokens")
-    if isinstance(tokens, dict) and tokens:
+    # attempts the relay already reported are charged once, never again here
+    if isinstance(tokens, dict) and tokens and not model_relay.ledger.reported:
         n = {k: v for k, v in tokens.items() if isinstance(v, int)}
         # input_tokens counts cached prompt tokens too
         read = n.get("cache_read", 0)

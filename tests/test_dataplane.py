@@ -818,6 +818,8 @@ def test_hermes_config_enables_vision_only_when_requested(monkeypatch):
     assert "vision" not in enabled["agent"]["disabled_toolsets"]
     assert "browser" in enabled["agent"]["disabled_toolsets"]
     assert "vision" in serve.DISABLED_TOOLSETS
+
+
 def run_snapshot(action, label, source, tools, snapshots):
     command = [
         sys.executable,

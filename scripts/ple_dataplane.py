@@ -873,6 +873,9 @@ def render_crop(
         "width": width,
         "height": height,
         "bytes": len(data),
+    }
+
+
 def _validate_label(label: Any) -> str:
     if not isinstance(label, str) or SNAPSHOT_LABEL_RE.fullmatch(label) is None:
         raise ValueError(f"invalid snapshot label: {label!r}")
@@ -1247,13 +1250,6 @@ def main(argv: list[str] | None = None) -> int:
     render_command.add_argument("--page", type=int, required=True)
     render_command.add_argument("--out", required=True)
     render_command.add_argument("--renderer", default=None)
-    args = parser.parse_args(argv)
-    try:
-        if args.command == "render_crop":
-            view = render_crop(args.pdf, args.page, args.out, args.renderer)
-        else:
-            view = digest(args.source, args.tools_dir)
-    except (OSError, ValueError) as exc:
     snapshot_command = commands.add_parser("snapshot", help="save or restore snapshots")
     snapshot_commands = snapshot_command.add_subparsers(
         dest="snapshot_command", required=True
@@ -1270,7 +1266,9 @@ def main(argv: list[str] | None = None) -> int:
     restore_command.add_argument("--snapshots-dir", default=str(SNAPSHOTS_DIR))
     args = parser.parse_args(argv)
     try:
-        if args.command == "digest":
+        if args.command == "render_crop":
+            view = render_crop(args.pdf, args.page, args.out, args.renderer)
+        elif args.command == "digest":
             view = digest(args.source, args.tools_dir)
         elif args.snapshot_command == "save":
             view = snapshot_save(

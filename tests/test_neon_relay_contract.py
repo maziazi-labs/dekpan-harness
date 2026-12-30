@@ -736,3 +736,384 @@ def test_anthropic_tool_schema_and_tool_use_input_are_not_mutated(
 def test_submission_installs_thinking_patch():
     manifest = Path(__file__).resolve().parents[1] / "submission.yaml"
     assert "thinking_patch.py /opt/harness/hermes" in manifest.read_text()
+
+
+class ScriptedUpstream(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers["Content-Length"])
+        payload = json.loads(self.rfile.read(length))
+        index = len(self.server.calls)
+        self.server.calls.append({"path": self.path, "payload": payload})
+        step = self.server.script[min(index, len(self.server.script) - 1)]
+        self.send_response(step.get("status", 200))
+        if "chunks" in step:
+            self.send_header(
+                "Content-Type", step.get("content_type", "text/event-stream")
+            )
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for chunk in step["chunks"]:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        else:
+            body = step.get("body", b"")
+            if isinstance(body, str):
+                body = body.encode()
+            self.send_header(
+                "Content-Type", step.get("content_type", "application/json")
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+@contextmanager
+def scripted_upstream(script):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ScriptedUpstream)
+    server.calls = []
+    server.script = list(script)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+class FakeClock:
+    def __init__(self, start=1000.0):
+        self.now = start
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def openai_sse(*events, done=True):
+    data = b"".join(
+        b"data: " + json.dumps(event).encode() + b"\n\n" for event in events
+    )
+    return data + (b"data: [DONE]\n\n" if done else b"")
+
+
+def sse_payloads(body):
+    events = []
+    for line in body.splitlines():
+        if line.startswith(b"data:"):
+            value = line[5:].strip()
+            if value != b"[DONE]":
+                events.append(json.loads(value))
+    return events
+
+
+def streamed_tool_calls(events):
+    calls = {}
+    for event in events:
+        for choice in event.get("choices") or []:
+            for call in (choice.get("delta") or {}).get("tool_calls") or []:
+                entry = calls.setdefault(
+                    call.get("index", 0),
+                    {"id": "", "name": "", "arguments": ""},
+                )
+                if call.get("id"):
+                    entry["id"] = call["id"]
+                function = call.get("function") or {}
+                entry["name"] += function.get("name") or ""
+                entry["arguments"] += function.get("arguments") or ""
+    return calls
+
+
+@pytest.mark.parametrize(
+    "tail_choices",
+    [[], [{"index": 0, "delta": {}, "finish_reason": None}]],
+)
+def test_usage_only_tail_after_finish_reason_is_one_response(monkeypatch, tail_choices):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    events = [
+        {
+            "id": "c1",
+            "choices": [
+                {"index": 0, "delta": {"content": "hel"}, "finish_reason": None}
+            ],
+        },
+        {
+            "id": "c1",
+            "choices": [
+                {"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}
+            ],
+        },
+        {
+            "id": "c1",
+            "choices": tail_choices,
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        },
+    ]
+    complete = openai_sse(*events)
+    with scripted_upstream([{"status": 200, "chunks": [complete]}]) as upstream_server:
+        env_for_neon(monkeypatch, upstream_server.server_port)
+        with serve.ModelRelay(profile="MEMO") as relay:
+            status, body = post(
+                relay,
+                "/v1/chat/completions",
+                {"model": MODEL, "messages": [], "stream": True},
+                token=relay.token,
+            )
+    assert status == 200
+    assert body == complete
+    assert len(upstream_server.calls) == 1
+    assert clock.sleeps == []
+    payload = upstream_server.calls[0]["payload"]
+    assert payload["stream"] is True
+    assert payload["stream_options"] == {"include_usage": True}
+    delivered = sse_payloads(body)
+    assert len([e for e in delivered if e.get("usage")]) == 1
+    finishes = [
+        choice["finish_reason"]
+        for event in delivered
+        for choice in event.get("choices") or []
+        if choice.get("finish_reason")
+    ]
+    assert finishes == ["stop"]
+
+
+def test_truncated_stream_is_discarded_and_retried_for_one_tool_call(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    partial = openai_sse(
+        {
+            "id": "bad",
+            "choices": [
+                {"index": 0, "delta": {"content": "PARTIAL"}, "finish_reason": None}
+            ],
+        },
+        {
+            "id": "bad",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_bad",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": '{"command":"p',
+                                },
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        done=False,
+    )
+    complete = openai_sse(
+        {
+            "id": "good",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_ok",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": '{"command":"ok"}',
+                                },
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "id": "good",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        },
+        {
+            "id": "good",
+            "choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+        },
+    )
+    with scripted_upstream(
+        [
+            {"status": 200, "chunks": [partial]},
+            {"status": 200, "chunks": [complete]},
+        ]
+    ) as upstream_server:
+        env_for_neon(monkeypatch, upstream_server.server_port)
+        with serve.ModelRelay(profile="MEMO") as relay:
+            status, body = post(
+                relay,
+                "/v1/chat/completions",
+                {"model": MODEL, "messages": [], "stream": True},
+                token=relay.token,
+            )
+    assert status == 200
+    assert body == complete
+    assert b"PARTIAL" not in body and b"call_bad" not in body
+    assert len(upstream_server.calls) == 2
+    assert clock.sleeps == [2]
+    assert all(
+        call["payload"]["stream"] is True
+        and call["payload"]["stream_options"] == {"include_usage": True}
+        for call in upstream_server.calls
+    )
+    delivered = sse_payloads(body)
+    calls = streamed_tool_calls(delivered)
+    assert len(calls) == 1
+    assert calls[0] == {
+        "id": "call_ok",
+        "name": "bash",
+        "arguments": '{"command":"ok"}',
+    }
+    assert len([event for event in delivered if event.get("usage")]) == 1
+
+
+def test_four_transient_failures_use_exact_retry_delays(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    script = [
+        {"status": 429, "body": b'{"error":{"message":"rate limited"}}'},
+        {"status": 503, "body": b'{"error":{"message":"unavailable"}}'},
+        {"status": 500, "body": b'{"error":{"message":"server error"}}'},
+        {"status": 502, "body": b'{"error":{"message":"bad gateway"}}'},
+    ]
+    with scripted_upstream(script) as upstream_server:
+        env_for_neon(monkeypatch, upstream_server.server_port)
+        with serve.ModelRelay(profile="MEMO") as relay:
+            status, body = post(
+                relay,
+                "/v1/chat/completions",
+                {"model": MODEL, "messages": [], "stream": True},
+                token=relay.token,
+            )
+    assert status == 502
+    error = json.loads(body)
+    assert error["error"]["message"]
+    assert len(upstream_server.calls) == 4
+    assert clock.sleeps == [2, 6, 18]
+    assert upstream_server.calls[0]["payload"]["stream"] is True
+    assert upstream_server.calls[0]["payload"]["stream_options"] == {
+        "include_usage": True
+    }
+
+
+def test_bad_request_is_never_retried(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    rejected = b'{"error":{"message":"invalid request"}}'
+    with scripted_upstream([{"status": 400, "body": rejected}]) as upstream_server:
+        env_for_neon(monkeypatch, upstream_server.server_port)
+        with serve.ModelRelay(profile="MEMO") as relay:
+            status, body = post(
+                relay,
+                "/v1/chat/completions",
+                {"model": MODEL, "messages": [], "stream": True},
+                token=relay.token,
+            )
+    assert status == 400
+    assert body == rejected
+    assert len(upstream_server.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_exhausted_incomplete_streams_return_controlled_failure(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    partial = openai_sse(
+        {
+            "id": "cut",
+            "choices": [
+                {"index": 0, "delta": {"content": "cut off"}, "finish_reason": None}
+            ],
+        },
+        done=False,
+    )
+    with scripted_upstream(
+        [{"status": 200, "chunks": [partial]}] * 4
+    ) as upstream_server:
+        env_for_neon(monkeypatch, upstream_server.server_port)
+        with serve.ModelRelay(profile="MEMO") as relay:
+            status, body = post(
+                relay,
+                "/v1/chat/completions",
+                {"model": MODEL, "messages": [], "stream": True},
+                token=relay.token,
+            )
+    assert status == 502
+    assert b"cut off" not in body
+    assert json.loads(body)["error"]["message"]
+    assert len(upstream_server.calls) == 4
+    assert clock.sleeps == [2, 6, 18]
+
+
+def test_retries_stop_when_deadline_would_be_exceeded(monkeypatch):
+    clock = FakeClock(start=0.0)
+    monkeypatch.setattr(serve, "time", clock)
+    monkeypatch.setattr(serve, "REQUEST_TIMEOUT_SEC", 10)
+    with scripted_upstream(
+        [{"status": 503, "body": b'{"error":{"message":"unavailable"}}'}] * 4
+    ) as upstream_server:
+        env_for_neon(monkeypatch, upstream_server.server_port)
+        with serve.ModelRelay(profile="MEMO") as relay:
+            status, _ = post(
+                relay,
+                "/v1/chat/completions",
+                {"model": MODEL, "messages": [], "stream": True},
+                token=relay.token,
+            )
+    assert status == 502
+    assert len(upstream_server.calls) == 3
+    assert clock.sleeps == [2, 6]
+
+
+@pytest.mark.parametrize("model", [MODEL, "custom-model"])
+def test_streaming_request_forces_stream_and_include_usage(monkeypatch, model):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    complete = openai_sse(
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"total_tokens": 1}},
+    )
+    with scripted_upstream([{"status": 200, "chunks": [complete]}]) as srv:
+        env_for_neon(monkeypatch, srv.server_port, model=model)
+        with serve.ModelRelay(profile="MEMO") as relay:
+            status, _ = post(
+                relay,
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [],
+                    "stream": False,
+                    "stream_options": {"continuous_usage_stats": True},
+                },
+                token=relay.token,
+            )
+    assert status == 200
+    payload = srv.calls[0]["payload"]
+    assert payload["stream"] is True
+    assert payload["stream_options"] == {
+        "continuous_usage_stats": True,
+        "include_usage": True,
+    }

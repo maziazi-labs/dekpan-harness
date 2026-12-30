@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Modified for Dekpan Harness to target Neon and omit the Claude-specific patch.
+# Modified for Dekpan Harness to target Neon with a loopback model relay.
 name: dekpan-harness
 model_api: google-cloud/gemini-4-neon
 install: >-
@@ -22,5 +22,6 @@ install: >-
   && cd /opt/harness/hermes
   && UV_PROJECT_ENVIRONMENT=/opt/harness/venv UV_COMPILE_BYTECODE=1
   uv sync --locked --no-dev --extra anthropic --extra mcp --python 3.14
+  && /opt/harness/venv/bin/python {src}/thinking_patch.py /opt/harness/hermes
   && /opt/harness/venv/bin/python -m compileall -q -j 0 /opt/harness/hermes
 serve: /opt/harness/venv/bin/python {src}/serve.py

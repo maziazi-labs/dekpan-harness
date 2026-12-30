@@ -22,12 +22,19 @@ reached through the local relay.
 
 from __future__ import annotations
 
+import hmac
+import http.client
 import json
 import os
 import pathlib
+import re
+import secrets
 import shutil
 import tempfile
-from typing import Any
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Self
+from urllib.parse import urlsplit, urlunsplit
 
 import taskbridge
 
@@ -68,15 +75,54 @@ TIMEOUT_ENV = {
     "HERMES_API_CALL_STALE_TIMEOUT": str(STREAM_IDLE_SEC),
     "HERMES_STREAM_READ_TIMEOUT": str(STREAM_IDLE_SEC),
 }
-# Claude's context window, which the compressor's summary call is told (any
-# other model's window hermes looks up itself)
+# Claude's context window, which the compressor's summary call is told
 CLAUDE_CONTEXT = 1_000_000
+# Neon's context window and output limit
+NEON_MODELS = ("gemini-4-neon", "google-cloud/gemini-4-neon")
+NEON_CONTEXT = 512_000
+NEON_MAX_OUTPUT = 32_768
 # turns a delegated subagent may take (hermes's default is 250)
 DELEGATE_MAX_ITERATIONS = 50
-# The model's highest reasoning level, as the evaluation server picks for a
-# request that names none: max for Claude and GLM, high for the others (Gemini
-# and gpt-oss refuse max). REASONING_EFFORT overrides it.
-HIGHEST_EFFORT = (("claude", "max"), ("glm", "max"))
+# Profiles select the reasoning effort for main, compression and delegated calls
+PROFILES = ("MEMO", "DESIGN", "HYBRID")
+PROFILE_ENV = "TASK_PROFILE"
+MEMO_EFFORT_ENV = "MEMO_REASONING_EFFORT"
+DESIGN_EFFORT_ENV = "DESIGN_REASONING_EFFORT"
+# Request ceiling on the loopback relay
+MAX_MODEL_BODY = 32 << 20
+# Fields that must never reach an upstream model endpoint
+NON_ANTHROPIC_STRIP = (
+    "thinkingBudget",
+    "cache_control",
+    "web_search_options",
+    "google_search",
+    "code_execution",
+    "reasoning",
+    "thinking",
+    "thinking_budget",
+    "reasoningEffort",
+    "budget_tokens",
+    "reasoning_effort",
+)
+ANTHROPIC_WIRE_STRIP = (
+    "thinkingBudget",
+    "web_search_options",
+    "google_search",
+    "code_execution",
+    "temperature",
+    "top_p",
+    "top_k",
+    "budget_tokens",
+)
+ANTHROPIC_STRIP = ("temperature", "top_p", "top_k", "budget_tokens")
+# Upstream credentials and endpoints stay in serve.py, never in Hermes's env
+SENSITIVE_ENV_PREFIXES = (
+    "OPENAI_",
+    "MODEL_",
+    "ANTHROPIC_",
+    "GOOGLE_",
+    "GEMINI_",
+)
 # Toolsets switched off: they need the internet, a display or a person, keep
 # state between runs, or are not needed for one task in a container.
 DISABLED_TOOLSETS = [
@@ -100,17 +146,465 @@ DISABLED_TOOLSETS = [
 ]
 
 
-def reasoning_effort() -> str:
-    """Returns the reasoning level hermes asks the task's model for.
+def normalize_profile(profile: str | None = None) -> str:
+    """Returns a known task profile in upper case.
+
+    Args:
+      profile: Profile name; defaults to `TASK_PROFILE` or `MEMO`.
 
     Returns:
-      `REASONING_EFFORT` if set, else the model's level in `HIGHEST_EFFORT`, else
-      `high`.
+      One of `MEMO`, `DESIGN` or `HYBRID`.
+
+    Raises:
+      ValueError: If the profile is not one of the known profiles.
     """
-    model = os.environ.get("MODEL_NAME", "").lower()
-    return os.environ.get("REASONING_EFFORT") or next(
-        (level for name, level in HIGHEST_EFFORT if name in model), "high"
-    )
+    value = str(profile or os.environ.get(PROFILE_ENV, "MEMO")).strip().upper()
+    if value not in PROFILES:
+        raise ValueError(f"Unknown profile: {profile!r}")
+    return value
+
+
+def reasoning_effort(profile: str | None = None) -> str:
+    """Returns the reasoning level hermes asks the task's model for.
+
+    MEMO uses `MEMO_REASONING_EFFORT` (default `medium`); DESIGN and HYBRID use
+    `DESIGN_REASONING_EFFORT` (default `high`).
+
+    Args:
+      profile: Task profile; defaults to `TASK_PROFILE` or `MEMO`.
+
+    Returns:
+      The reasoning effort string for the profile.
+    """
+    if normalize_profile(profile) == "MEMO":
+        return os.environ.get(MEMO_EFFORT_ENV) or "medium"
+    return os.environ.get(DESIGN_EFFORT_ENV) or "high"
+
+
+def provider_kind(model: str | None = None) -> str:
+    """Selects the provider policy from MODEL_NAME and the environment.
+
+    Args:
+      model: Model name; defaults to `MODEL_NAME`.
+
+    Returns:
+      `neon`, `anthropic` or `custom`.
+    """
+    name = (model or os.environ.get("MODEL_NAME", "")).lower()
+    if os.environ.get("ANTHROPIC_BASE_URL") or "claude" in name:
+        return "anthropic"
+    if name in NEON_MODELS:
+        return "neon"
+    return "custom"
+
+
+def _env_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return None
+
+
+def context_length(kind: str | None = None) -> int | None:
+    """Returns the context window for the provider policy.
+
+    Args:
+      kind: Provider kind; defaults to `provider_kind()`.
+
+    Returns:
+      Context length in tokens, or `None` when unknown.
+    """
+    kind = kind or provider_kind()
+    if kind == "neon":
+        return NEON_CONTEXT
+    if kind == "anthropic":
+        return CLAUDE_CONTEXT
+    return _env_int("MODEL_CONTEXT_LENGTH")
+
+
+def max_output_tokens(kind: str | None = None) -> int | None:
+    """Returns the output token limit for the provider policy.
+
+    Args:
+      kind: Provider kind; defaults to `provider_kind()`.
+
+    Returns:
+      Output token limit, or `None` when the provider leaves it unset.
+    """
+    kind = kind or provider_kind()
+    if kind == "neon":
+        return NEON_MAX_OUTPUT
+    if kind == "custom":
+        return _env_int("MODEL_MAX_TOKENS")
+    return None
+
+
+def _strip_fields(value: Any, names: tuple[str, ...]) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _strip_fields(child, names)
+            for key, child in value.items()
+            if key not in names
+        }
+    if isinstance(value, list):
+        return [_strip_fields(child, names) for child in value]
+    return value
+
+
+def _local_tools(tools: Any, *, anthropic: bool = False) -> list[dict[str, Any]]:
+    kept = []
+    for tool in tools if isinstance(tools, list) else []:
+        if not isinstance(tool, dict):
+            continue
+        if anthropic:
+            if (
+                tool.get("type") in (None, "custom")
+                and isinstance(tool.get("name"), str)
+                and isinstance(tool.get("input_schema"), dict)
+            ):
+                kept.append(tool)
+        elif (
+            tool.get("type") == "function"
+            and isinstance(tool.get("function"), dict)
+            and isinstance(tool["function"].get("name"), str)
+        ):
+            kept.append(tool)
+    return kept
+
+
+def _drop_required_tool_choice(payload: dict[str, Any]) -> None:
+    choice = payload.get("tool_choice")
+    if choice is None:
+        return
+    if isinstance(choice, str) and choice in ("auto", "none"):
+        return
+    if isinstance(choice, dict) and choice.get("type") == "auto":
+        return
+    payload.pop("tool_choice", None)
+
+
+def _mark_blocks(blocks: Any, marker: dict[str, str]) -> Any:
+    if isinstance(blocks, str) and blocks:
+        return [{"type": "text", "text": blocks, "cache_control": dict(marker)}]
+    if (
+        isinstance(blocks, list)
+        and blocks
+        and isinstance(blocks[-1], dict)
+        and not any(isinstance(b, dict) and "cache_control" in b for b in blocks)
+    ):
+        marked = dict(blocks[-1])
+        marked["cache_control"] = dict(marker)
+        return [*blocks[:-1], marked]
+    return blocks
+
+
+def _mark_anthropic_cache(payload: dict[str, Any]) -> dict[str, Any]:
+    marker = {"type": "ephemeral"}
+    if "system" in payload:
+        payload["system"] = _mark_blocks(payload["system"], marker)
+    messages = payload.get("messages")
+    if isinstance(messages, list) and messages and isinstance(messages[-1], dict):
+        last = dict(messages[-1])
+        if isinstance(last.get("content"), (str, list)):
+            last["content"] = _mark_blocks(last["content"], marker)
+            messages[-1] = last
+    return payload
+
+
+def _mark_openai_cache(payload: dict[str, Any]) -> dict[str, Any]:
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return payload
+    marker = {"type": "ephemeral"}
+    for index in {0, len(messages) - 1}:
+        message = messages[index]
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and content:
+            message["content"] = [
+                {
+                    "type": "text",
+                    "text": content,
+                    "cache_control": dict(marker),
+                }
+            ]
+        elif isinstance(content, list) and content and isinstance(content[-1], dict):
+            marked = dict(content[-1])
+            marked["cache_control"] = dict(marker)
+            message["content"] = [*content[:-1], marked]
+        elif isinstance(content, dict):
+            marked = dict(content)
+            marked["cache_control"] = dict(marker)
+            message["content"] = marked
+    return payload
+
+
+def _endpoint(base: str, suffix: str) -> str | None:
+    try:
+        parts = urlsplit(base)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    path = parts.path.rstrip("/") + suffix
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
+class ModelRelay:
+    """Loopback relay applying provider policy to main and auxiliary calls.
+
+    Hermes receives this relay's URL and a per-session token; upstream keys and
+    endpoints stay in this process. Both the OpenAI-compatible
+    `/v1/chat/completions` route (Neon, custom and compression calls) and the
+    Anthropic `/v1/messages` route (native Anthropic provider) are forwarded
+    after sanitizing the payload for the selected provider policy.
+    """
+
+    def __init__(self, profile: str | None = None):
+        self.profile = normalize_profile(profile)
+        self.model = os.environ["MODEL_NAME"]
+        self.kind = provider_kind(self.model)
+        self.token = secrets.token_hex(16)
+        self.send_effort = os.environ.get("SEND_REASONING_EFFORT", "0") == "1"
+        self.context_length = context_length(self.kind)
+        self.max_output_tokens = max_output_tokens(self.kind)
+        self.url = ""
+        self._server: _ModelServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> Self:
+        self._server = _ModelServer(("127.0.0.1", 0), self)
+        host, port = self._server.server_address[:2]
+        self.url = f"http://{host}:{port}"
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def effort(self) -> str:
+        return reasoning_effort(self.profile)
+
+    def upstream(self, wire: str) -> tuple[str, str] | None:
+        """Returns the upstream URL and key for a wire protocol, if configured."""
+        if wire == "anthropic":
+            base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+            if not base:
+                return None
+            key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get(
+                "MODEL_API_KEY", ""
+            )
+            url = _endpoint(base, "/v1/messages")
+            return (url, key) if url else None
+        base = os.environ.get("MODEL_BASE_URL", "").strip()
+        if not base:
+            anthropic_base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+            base = anthropic_base.rstrip("/") + "/v1" if anthropic_base else ""
+        if not base:
+            return None
+        key = os.environ.get("MODEL_API_KEY") or os.environ.get("ANTHROPIC_API_KEY", "")
+        url = _endpoint(base, "/chat/completions")
+        return (url, key) if url else None
+
+    def sanitize(self, payload: dict[str, Any], wire: str) -> dict[str, Any]:
+        """Applies the provider policy for `wire` to an upstream payload."""
+        if wire == "anthropic":
+            return self._anthropic_payload(payload)
+        return self._openai_payload(payload)
+
+    def _openai_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        out = _strip_fields(payload, NON_ANTHROPIC_STRIP)
+        out["model"] = self.model
+        tools = _local_tools(out.get("tools"))
+        if tools:
+            out["tools"] = tools
+        else:
+            out.pop("tools", None)
+            out.pop("tool_choice", None)
+            out.pop("parallel_tool_calls", None)
+        if self.kind != "custom" or self.send_effort:
+            out["reasoning_effort"] = self.effort()
+        if self.kind == "anthropic":
+            out = _strip_fields(out, ANTHROPIC_STRIP)
+            _drop_required_tool_choice(out)
+            out = _mark_openai_cache(out)
+        limit = self.max_output_tokens
+        if limit is not None:
+            current = out.get("max_completion_tokens", out.get("max_tokens"))
+            value = (
+                min(current, limit)
+                if isinstance(current, int)
+                and not isinstance(current, bool)
+                and current > 0
+                else limit
+            )
+            if "max_completion_tokens" in out:
+                out["max_completion_tokens"] = value
+            else:
+                out["max_tokens"] = value
+        return out
+
+    def _anthropic_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        out = _strip_fields(payload, ANTHROPIC_WIRE_STRIP)
+        out["model"] = self.model
+        thinking = out.get("thinking")
+        if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+            out.pop("thinking", None)
+        tools = _local_tools(out.get("tools"), anthropic=True)
+        if tools:
+            out["tools"] = tools
+        else:
+            out.pop("tools", None)
+            out.pop("tool_choice", None)
+        _drop_required_tool_choice(out)
+        return _mark_anthropic_cache(out)
+
+
+class _ModelServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address: tuple[str, int], relay: ModelRelay):
+        self.relay = relay
+        super().__init__(address, _ModelHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        print("Model relay request failed.", flush=True)
+
+
+class _ModelHandler(BaseHTTPRequestHandler):
+    server: _ModelServer
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        relay = self.server.relay
+        path = urlsplit(self.path).path
+        if path == "/v1/messages":
+            if relay.kind != "anthropic":
+                return self._error(404, "Unknown route")
+            wire = "anthropic"
+        elif path == "/v1/chat/completions":
+            wire = "openai"
+        else:
+            return self._error(404, "Unknown route")
+        if not self._authorized(relay.token):
+            return self._error(401, "Invalid relay credentials")
+        payload = self._json_body()
+        if payload is None:
+            return
+        try:
+            outgoing = relay.sanitize(payload, wire)
+            encoded = json.dumps(outgoing, allow_nan=False).encode()
+        except (ValueError, RecursionError):
+            return self._error(400, "Invalid JSON")
+        self._forward(relay, wire, encoded)
+
+    def _authorized(self, token: str) -> bool:
+        expected = token.encode("ascii")
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) == 1:
+            scheme, _, value = auth[0].partition(" ")
+            if scheme.lower() == "bearer" and hmac.compare_digest(
+                value.encode("latin-1"), expected
+            ):
+                return True
+        keys = self.headers.get_all("x-api-key", [])
+        return len(keys) == 1 and hmac.compare_digest(
+            keys[0].encode("latin-1"), expected
+        )
+
+    def _json_body(self) -> dict[str, Any] | None:
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            "Transfer-Encoding" in self.headers
+            or len(lengths) != 1
+            or not re.fullmatch(r"[0-9]{1,10}", lengths[0])
+        ):
+            self._error(400, "Expected a Content-Length framed request")
+            return None
+        length = int(lengths[0])
+        if length > MAX_MODEL_BODY:
+            self._error(413, "Request too large")
+            return None
+        try:
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            self._error(400, "Invalid JSON")
+            return None
+        if not isinstance(payload, dict):
+            self._error(400, "Expected a JSON object")
+            return None
+        return payload
+
+    def _error(self, status: int, message: str) -> None:
+        body = json.dumps({"error": {"message": message}}).encode()
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _forward(self, relay: ModelRelay, wire: str, encoded: bytes) -> None:
+        target = relay.upstream(wire)
+        if target is None:
+            return self._error(502, "Model upstream is not configured")
+        url, key = target
+        parts = urlsplit(url)
+        connection = (
+            http.client.HTTPSConnection
+            if parts.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        upstream = connection(parts.hostname, parts.port, timeout=REQUEST_TIMEOUT_SEC)
+        headers = {"Content-Type": "application/json"}
+        if wire == "anthropic":
+            headers["x-api-key"] = key
+            headers["anthropic-version"] = (
+                self.headers.get("anthropic-version") or "2023-06-01"
+            )
+            beta = self.headers.get_all("anthropic-beta", [])
+            if len(beta) == 1:
+                headers["anthropic-beta"] = beta[0]
+        else:
+            headers["Authorization"] = f"Bearer {key}"
+        started = False
+        try:
+            upstream.request("POST", parts.path, encoded, headers)
+            with upstream.getresponse() as response:
+                started = True
+                self.close_connection = True
+                self.send_response(response.status)
+                content_type = response.getheader("Content-Type")
+                if content_type:
+                    self.send_header("Content-Type", content_type)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while chunk := response.read1(65536):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+        except (http.client.HTTPException, OSError, ValueError):
+            if not started:
+                self._error(502, "Model upstream connection failed")
+        finally:
+            upstream.close()
 
 
 def run_budget(left: float) -> int:
@@ -131,60 +625,79 @@ def run_budget(left: float) -> int:
     return max(1, int(wrap_up / 0.8))
 
 
-def model_provider() -> tuple[str, dict[str, Any], dict[str, str]]:
+def model_provider(
+    relay: ModelRelay,
+) -> tuple[str, dict[str, Any], dict[str, str]]:
     """Returns the Hermes provider, its config entries, and its environment.
+
+    Both the main provider and the compression summary route point at the
+    loopback `relay`; Hermes only receives the relay's per-session token.
+
+    Args:
+      relay: The active loopback model relay.
 
     Returns:
       A tuple of `(provider_name, config_dict, env_dict)` for the task's model.
       `config_dict` names the model and the provider with its `TIMEOUTS`.
-      `env_dict` holds the API key under `OPENAI_KEY_ENV` and, for Claude,
-      the endpoint whose thinking is sent back under `NATIVE_THINKING_ENV`.
+      `env_dict` holds the relay token under `OPENAI_KEY_ENV`; for Anthropic it
+      also points `ANTHROPIC_BASE_URL` and `NATIVE_THINKING_ENV` at the relay.
     """
     name = os.environ["MODEL_NAME"]
-    # the key of the OpenAI-compatible endpoint, which `summary_route` uses too
-    env = {OPENAI_KEY_ENV: os.environ.get("MODEL_API_KEY", "")}
-    if os.environ.get("ANTHROPIC_BASE_URL"):
-        env[NATIVE_THINKING_ENV] = os.environ["ANTHROPIC_BASE_URL"]
-        config = {"model": name, "providers": {"anthropic": TIMEOUTS}}
-        return "anthropic", config, env
+    if relay.kind == "anthropic" and os.environ.get("ANTHROPIC_BASE_URL"):
+        env = {
+            OPENAI_KEY_ENV: relay.token,
+            "ANTHROPIC_API_KEY": relay.token,
+            "ANTHROPIC_BASE_URL": relay.url,
+            NATIVE_THINKING_ENV: relay.url,
+        }
+        entry = {**TIMEOUTS}
+        if relay.context_length is not None:
+            entry["context_length"] = relay.context_length
+        return (
+            "anthropic",
+            {"model": name, "providers": {"anthropic": entry}},
+            env,
+        )
     entry = {
-        "base_url": os.environ["MODEL_BASE_URL"],
+        "base_url": relay.url + "/v1",
         "key_env": OPENAI_KEY_ENV,
         "api_mode": "chat_completions",
         **TIMEOUTS,
     }
+    model = {"default": name, "provider": OPENAI_PROVIDER}
+    if relay.context_length is not None:
+        entry["context_length"] = relay.context_length
+        model["context_length"] = relay.context_length
     return (
         OPENAI_PROVIDER,
-        {
-            "model": {"default": name, "provider": OPENAI_PROVIDER},
-            "providers": {OPENAI_PROVIDER: entry},
-        },
-        env,
+        {"model": model, "providers": {OPENAI_PROVIDER: entry}},
+        {OPENAI_KEY_ENV: relay.token},
     )
 
 
-def summary_route() -> dict[str, Any]:
+def summary_route(relay: ModelRelay) -> dict[str, Any]:
     """Builds the configuration for Hermes's context-compaction summary calls.
 
-    Hermes summarizes older turns via a side call, but its Anthropic helper
-    rejects non-Anthropic URLs (such as the evaluation gateway) and drops turns
-    without summarizing. Routing compaction through the OpenAI-compatible
-    endpoint (`MODEL_BASE_URL`) avoids this check. For Claude, `context_length` is
-    also set explicitly so Hermes does not fall back to a smaller guess.
+    The summary route uses the same loopback model relay and provider policy as
+    the main provider, so auxiliary calls cannot bypass the relay.
+
+    Args:
+      relay: The active loopback model relay.
 
     Returns:
       The `auxiliary.compression` entry of `config.yaml`.
     """
-    route = {
+    route: dict[str, Any] = {
         "provider": "custom",
         "model": os.environ["MODEL_NAME"],
-        "base_url": os.environ["MODEL_BASE_URL"],
+        "base_url": relay.url + "/v1",
         "key_env": OPENAI_KEY_ENV,
+        "api_mode": "chat_completions",
         "timeout": AUX_TIMEOUT_SEC,
         "no_progress_timeout": AUX_TIMEOUT_SEC,
     }
-    if os.environ.get("ANTHROPIC_BASE_URL"):
-        route["context_length"] = CLAUDE_CONTEXT
+    if relay.context_length is not None:
+        route["context_length"] = relay.context_length
     return route
 
 
@@ -192,6 +705,7 @@ def hermes_config(
     session: taskbridge.Session,
     relay: taskbridge.Relay,
     model: dict[str, Any],
+    model_relay: ModelRelay,
 ) -> dict[str, Any]:
     """Builds the Hermes `config.yaml` dictionary for a task session.
 
@@ -199,6 +713,7 @@ def hermes_config(
       session: The active task session.
       relay: The local HTTP relay for the task container.
       model: Model configuration entries from `model_provider`.
+      model_relay: The loopback relay for model calls.
 
     Returns:
       The configuration dictionary to serialize as `config.yaml`.
@@ -209,16 +724,17 @@ def hermes_config(
         "agent": {
             "max_turns": MAX_TURNS,
             "disabled_toolsets": DISABLED_TOOLSETS,
-            "reasoning_effort": reasoning_effort(),
+            "reasoning_effort": model_relay.effort(),
         },
         "memory": {"memory_enabled": False, "user_profile_enabled": False},
         "compression": {"enabled": True, "threshold": 0.85},
         "terminal": {"backend": "task", "cwd": session.workdir, "timeout": 180},
+        # Delegated children inherit this provider and its relay key.
         "delegation": {"max_iterations": DELEGATE_MAX_ITERATIONS},
         "checkpoints": {"enabled": False},
         "auxiliary": {
             "title_generation": {"enabled": False},
-            "compression": summary_route(),
+            "compression": summary_route(model_relay),
             "vision": {"timeout": AUX_TIMEOUT_SEC},
         },
         "curator": {"enabled": False},
@@ -291,59 +807,63 @@ async def solve(session: taskbridge.Session) -> str:
         (home / "cache" / "terminal-output").touch()
         query = home / "task.md"
         query.write_text(session.instruction)
-        provider, model, model_env = model_provider()
-        async with taskbridge.Relay(session) as relay:
-            # written as JSON, which is valid YAML, so serve.py does not need PyYAML
-            (home / "config.yaml").write_text(
-                json.dumps(hermes_config(session, relay, model), indent=2)
-            )
-            # hermes would pick up OPENAI_* on its own; it gets the key only under the
-            # names its config reads (ANTHROPIC_API_KEY, OPENAI_KEY_ENV in model_env)
-            env = {
-                k: v
-                for k, v in relay.env().items()
-                if not k.startswith(("OPENAI_", "MODEL_"))
-            }
-            env.update(
-                model_env,
-                **TIMEOUT_ENV,
-                HERMES_HOME=str(home),
-                TERMINAL_ENV="task",
-                TERMINAL_CWD=session.workdir,
-                TASK_WORKDIR=session.workdir,
-                TASKBRIDGE_DIR=str(HERE),
-                NO_COLOR="1",
-                TERM="dumb",
-            )
-            argv = [
-                HERMES,
-                "--yolo",
-                "chat",
-                "--query-file",
-                str(query),
-                "--format",
-                "stream-json",
-                "--model",
-                os.environ["MODEL_NAME"],
-                "--provider",
-                provider,
-                "--ignore-rules",
-                "--source",
-                "tool",
-            ]
-            left = session.time_left()
-            if left is not None:
-                argv += ["--run-budget", str(run_budget(left))]
-            events = Events(session)
-            done = await taskbridge.run_process(
-                argv,
-                session,
-                env=env,
-                cwd=str(home),
-                on_line=events.on_line,
-                stop_before_sec=STOP_BEFORE_SEC,
-                log_prefix="hermes: ",
-            )
+        with ModelRelay(os.environ.get(PROFILE_ENV, "MEMO")) as model_relay:
+            provider, model, model_env = model_provider(model_relay)
+            async with taskbridge.Relay(session) as relay:
+                # written as JSON, which is valid YAML, so serve.py does not need PyYAML
+                (home / "config.yaml").write_text(
+                    json.dumps(
+                        hermes_config(session, relay, model, model_relay),
+                        indent=2,
+                    )
+                )
+                # hermes would pick up OPENAI_* on its own; it gets only the relay
+                # token under the names its config reads
+                env = {
+                    k: v
+                    for k, v in relay.env().items()
+                    if not k.startswith(SENSITIVE_ENV_PREFIXES)
+                }
+                env.update(
+                    model_env,
+                    **TIMEOUT_ENV,
+                    HERMES_HOME=str(home),
+                    TERMINAL_ENV="task",
+                    TERMINAL_CWD=session.workdir,
+                    TASK_WORKDIR=session.workdir,
+                    TASKBRIDGE_DIR=str(HERE),
+                    NO_COLOR="1",
+                    TERM="dumb",
+                )
+                argv = [
+                    HERMES,
+                    "--yolo",
+                    "chat",
+                    "--query-file",
+                    str(query),
+                    "--format",
+                    "stream-json",
+                    "--model",
+                    os.environ["MODEL_NAME"],
+                    "--provider",
+                    provider,
+                    "--ignore-rules",
+                    "--source",
+                    "tool",
+                ]
+                left = session.time_left()
+                if left is not None:
+                    argv += ["--run-budget", str(run_budget(left))]
+                events = Events(session)
+                done = await taskbridge.run_process(
+                    argv,
+                    session,
+                    env=env,
+                    cwd=str(home),
+                    on_line=events.on_line,
+                    stop_before_sec=STOP_BEFORE_SEC,
+                    log_prefix="hermes: ",
+                )
     tokens = events.result.get("tokens")
     if isinstance(tokens, dict) and tokens:
         n = {k: v for k, v in tokens.items() if isinstance(v, int)}

@@ -55,6 +55,7 @@ assert config["terminal"]["cwd"] == "/app"
 assert sys.argv[sys.argv.index("--model")+1] == "gemini-4-neon"
 assert sys.argv[sys.argv.index("--provider")+1] == "task-model"
 assert sys.argv[sys.argv.index("--format")+1] == "stream-json"
+assert int(sys.argv[sys.argv.index("--run-budget")+1]) > 0
 provider = config["providers"]["task-model"]
 assert provider["base_url"].startswith("http://127.0.0.1:")
 assert (
@@ -114,7 +115,7 @@ print(json.dumps({"type": "result", "text": text.strip() + " " + model,
             instruction="echo ok",
             workdir="/app",
             mcp_servers=[],
-            time_left=lambda: 30,
+            limits={"agent_timeout_sec": 30},
             final_message="",
             log=AsyncMock(),
             exec=AsyncMock(return_value={"ok": True, "stdout": "ok\n"}),

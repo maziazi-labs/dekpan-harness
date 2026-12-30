@@ -174,6 +174,19 @@ DISABLED_TOOLSETS = [
 ]
 
 
+def disabled_toolsets() -> list[str]:
+    """Returns the toolsets disabled for this run.
+
+    Vision stays disabled unless `ENABLE_VISION=1` explicitly opts in.
+
+    Returns:
+      The toolset names passed to Hermes `agent.disabled_toolsets`.
+    """
+    if os.environ.get("ENABLE_VISION") == "1":
+        return [name for name in DISABLED_TOOLSETS if name != "vision"]
+    return list(DISABLED_TOOLSETS)
+
+
 def normalize_profile(profile: str | None = None) -> str:
     """Returns a known task profile in upper case.
 
@@ -1180,7 +1193,7 @@ def hermes_config(
         "toolsets": ["hermes-cli"],
         "agent": {
             "max_turns": MAX_TURNS,
-            "disabled_toolsets": DISABLED_TOOLSETS,
+            "disabled_toolsets": disabled_toolsets(),
             "reasoning_effort": model_relay.effort(),
         },
         "memory": {"memory_enabled": False, "user_profile_enabled": False},

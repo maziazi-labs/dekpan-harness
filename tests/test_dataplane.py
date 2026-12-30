@@ -2,8 +2,11 @@
 
 import base64
 import hashlib
+import importlib.util
 import json
+import os
 import shlex
+import struct
 import subprocess
 import sys
 import time
@@ -13,6 +16,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 import scripts.ple_dataplane as dataplane
+import serve
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ple_dataplane.py"
 
@@ -525,3 +529,292 @@ def test_pdf_optional_pymupdf_path(tmp_path, monkeypatch):
     assert [rule["text"] for rule in parsed.rules] == ["From pymupdf"]
     assert parsed.flags == []
     assert document.closed is True
+
+
+FAKE_PYMUPDF = r"""
+import builtins
+import struct
+import zlib
+
+PAGE_COUNT = {page_count}
+PAGE_WIDTH = {width}
+PAGE_HEIGHT = {height}
+PAD_PER_PIXEL = {pad}
+TEXT = {text!r}
+
+
+class Matrix:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+
+def _chunk(kind, data):
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    )
+
+
+def _png(width, height):
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"\x00" * (height * (1 + width * 3))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", header)
+        + _chunk(b"IDAT", zlib.compress(raw, 1))
+        + _chunk(b"IEND", b"")
+    )
+
+
+class Pixmap:
+    def __init__(self, width, height):
+        self.width = width
+        self.height = height
+
+    def tobytes(self, fmt):
+        assert fmt == "png"
+        return _png(self.width, self.height) + b"\x00" * (
+            self.width * self.height * PAD_PER_PIXEL
+        )
+
+
+class _Rect:
+    width = PAGE_WIDTH
+    height = PAGE_HEIGHT
+
+
+class Page:
+    rect = _Rect()
+
+    def get_text(self, mode):
+        return TEXT
+
+    def get_pixmap(self, matrix, alpha):
+        assert alpha is False
+        return Pixmap(
+            max(1, round(PAGE_WIDTH * matrix.a)),
+            max(1, round(PAGE_HEIGHT * matrix.a)),
+        )
+
+
+class Document:
+    page_count = PAGE_COUNT
+
+    def __init__(self):
+        self.pages = [Page() for _ in range(PAGE_COUNT)]
+
+    def __getitem__(self, index):
+        return self.pages[index]
+
+    def __iter__(self):
+        return iter(self.pages)
+
+    def close(self):
+        self.closed = True
+
+
+def open(path):
+    with builtins.open(path, "rb") as handle:
+        if handle.read(5) != b"%PDF-":
+            raise ValueError("missing %PDF header")
+    return Document()
+"""
+
+
+def fake_source(page_count=1, width=800, height=1000, pad=0, text=""):
+    return FAKE_PYMUPDF.format(
+        page_count=page_count, width=width, height=height, pad=pad, text=text
+    )
+
+
+def load_fake_pymupdf(monkeypatch, tmp_path, **options):
+    directory = tmp_path / "fakelib"
+    directory.mkdir(exist_ok=True)
+    source = directory / "pymupdf.py"
+    source.write_text(fake_source(**options))
+    spec = importlib.util.spec_from_file_location("pymupdf", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, "pymupdf", module)
+    return module
+
+
+def run_dataplane(args, pythonpath=None):
+    env = dict(os.environ)
+    if pythonpath is not None:
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(pythonpath), env.get("PYTHONPATH", "")]
+        )
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+
+
+def png_size(data):
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    return struct.unpack(">II", data[16:24])
+
+
+def test_render_crop_cli_writes_bounded_png(tmp_path):
+    fake = tmp_path / "fakelib"
+    fake.mkdir()
+    (fake / "pymupdf.py").write_text(fake_source(width=800, height=1000))
+    pdf = tmp_path / "drawing.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    out = tmp_path / "crops" / "page.png"
+
+    result = run_dataplane(
+        ["render_crop", str(pdf), "--page", "1", "--out", str(out)],
+        pythonpath=fake,
+    )
+
+    assert result.returncode == 0, result.stderr.decode()
+    info = json.loads(result.stdout)
+    data = out.read_bytes()
+    width, height = png_size(data)
+    assert (width, height) == (info["width"], info["height"])
+    assert max(width, height) == dataplane.MAX_IMAGE_EDGE
+    assert max(width, height) <= 2048
+    assert len(data) == info["bytes"] < dataplane.MAX_IMAGE_BYTES
+    assert info["page"] == 1
+    assert info["renderer"] == "pymupdf"
+
+
+def test_render_crop_shrinks_until_below_byte_limit(tmp_path):
+    fake = tmp_path / "fakelib"
+    fake.mkdir()
+    (fake / "pymupdf.py").write_text(fake_source(width=1000, height=1000, pad=2))
+    pdf = tmp_path / "photo.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    out = tmp_path / "page.png"
+
+    result = run_dataplane(
+        ["render_crop", str(pdf), "--page", "1", "--out", str(out)],
+        pythonpath=fake,
+    )
+
+    assert result.returncode == 0, result.stderr.decode()
+    info = json.loads(result.stdout)
+    data = out.read_bytes()
+    width, height = png_size(data)
+    assert len(data) == info["bytes"] < 1_500_000
+    assert (width, height) == (info["width"], info["height"])
+    assert 0 < max(width, height) < dataplane.MAX_IMAGE_EDGE
+
+
+def test_render_crop_reports_unsupported_renderer_and_invalid_page(
+    tmp_path, monkeypatch, capsys
+):
+    load_fake_pymupdf(monkeypatch, tmp_path, page_count=1)
+    pdf = tmp_path / "drawing.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    out = tmp_path / "page.png"
+
+    assert (
+        dataplane.main(["render_crop", str(pdf), "--page", "0", "--out", str(out)]) == 2
+    )
+    assert "invalid page" in capsys.readouterr().err
+
+    assert (
+        dataplane.main(
+            [
+                "render_crop",
+                str(pdf),
+                "--page",
+                "1",
+                "--out",
+                str(out),
+                "--renderer",
+                "ghostscript",
+            ]
+        )
+        == 2
+    )
+    err = capsys.readouterr().err
+    assert "unsupported renderer" in err
+    assert "ghostscript" in err
+
+    assert (
+        dataplane.main(["render_crop", str(pdf), "--page", "2", "--out", str(out)]) == 2
+    )
+    assert "invalid page" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_missing_renderer_leaves_text_digest_available(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "notes.txt").write_text("alpha\n")
+    (source / "scan.pdf").write_bytes(
+        b"%PDF-1.4\n1 0 obj\n<< /Type /XObject /Subtype /Image >>\nendobj\n%%EOF\n"
+    )
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
+    monkeypatch.setitem(sys.modules, "fitz", None)
+    tools = tmp_path / "tools"
+
+    view = dataplane.digest(source, tools)
+    entries = {entry["path"]: entry for entry in view["inventory"]}
+    assert entries["scan.pdf"]["flags"] == ["NEEDS_VISUAL_INSPECTION"]
+    assert [rule["text"] for rule in view["rules"]] == ["alpha"]
+
+    out = tmp_path / "page.png"
+    code = dataplane.main(
+        ["render_crop", str(source / "scan.pdf"), "--page", "1", "--out", str(out)]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "renderer unavailable" in err
+    assert "Traceback" not in err
+    assert not out.exists()
+
+
+def test_visual_hint_does_not_trigger_rendering(tmp_path, monkeypatch):
+    module = load_fake_pymupdf(monkeypatch, tmp_path)
+    calls = []
+    original = module.Page.get_pixmap
+
+    def spy(self, **kwargs):
+        calls.append(kwargs)
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(module.Page, "get_pixmap", spy)
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    source = tmp_path / "scan"
+    source.mkdir()
+    (source / "sheet.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    tools = tmp_path / "tools"
+
+    view = dataplane.digest(source, tools)
+
+    assert view["inventory"][0]["flags"] == ["NEEDS_VISUAL_INSPECTION"]
+    assert calls == []
+    assert not list(source.glob("*.png"))
+    assert not list(tools.glob("*.png"))
+
+
+def test_hermes_config_enables_vision_only_when_requested(monkeypatch):
+    monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
+    relay = types.SimpleNamespace(
+        url="http://127.0.0.1:9",
+        token="tok",
+        context_length=None,
+        effort=lambda: "medium",
+    )
+    session = types.SimpleNamespace(workdir="/app", mcp_servers=[])
+
+    monkeypatch.delenv("ENABLE_VISION", raising=False)
+    default = serve.hermes_config(session, None, {"model": {}, "providers": {}}, relay)
+    assert "vision" in default["agent"]["disabled_toolsets"]
+
+    monkeypatch.setenv("ENABLE_VISION", "1")
+    enabled = serve.hermes_config(session, None, {"model": {}, "providers": {}}, relay)
+    assert "vision" not in enabled["agent"]["disabled_toolsets"]
+    assert "browser" in enabled["agent"]["disabled_toolsets"]
+    assert "vision" in serve.DISABLED_TOOLSETS

@@ -46,6 +46,10 @@ MAX_TEXT_BYTES = 4 * 1024 * 1024
 MAX_XML_BYTES = 32 * 1024 * 1024
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 
+MAX_IMAGE_EDGE = 2048
+MAX_IMAGE_BYTES = 1_500_000
+RENDERER_NAME = "pymupdf"
+
 NEEDS_VISUAL_INSPECTION = "NEEDS_VISUAL_INSPECTION"
 
 TEXT_SUFFIXES = frozenset(
@@ -772,15 +776,119 @@ def digest(
     return _fit_stdout(full)
 
 
+def _renderer_name(name: str | None) -> str:
+    requested = (name or RENDERER_NAME).strip().lower()
+    if requested != RENDERER_NAME:
+        raise ValueError(
+            f"unsupported renderer: {requested} (supported: {RENDERER_NAME})"
+        )
+    return requested
+
+
+def _renderer() -> Any:
+    try:
+        import pymupdf
+
+        return pymupdf
+    except ImportError:
+        pass
+    try:
+        import fitz as pymupdf
+
+        return pymupdf
+    except ImportError:
+        raise ValueError(
+            f"renderer unavailable: optional {RENDERER_NAME} is not installed"
+        ) from None
+
+
+def _render_png(module: Any, page: Any) -> tuple[bytes, int, int]:
+    rect = page.rect
+    longest = max(float(rect.width), float(rect.height))
+    if longest <= 0:
+        raise ValueError("invalid page: empty page area")
+    scale = MAX_IMAGE_EDGE / longest
+    for _ in range(32):
+        pixmap = page.get_pixmap(matrix=module.Matrix(scale, scale), alpha=False)
+        width, height = int(pixmap.width), int(pixmap.height)
+        data = pixmap.tobytes("png")
+        if max(width, height) > MAX_IMAGE_EDGE:
+            scale *= MAX_IMAGE_EDGE / max(width, height)
+            continue
+        if len(data) >= MAX_IMAGE_BYTES:
+            ratio = (MAX_IMAGE_BYTES / len(data)) ** 0.5 * 0.95
+            scale *= min(0.9, ratio)
+            continue
+        if width < 1 or height < 1:
+            break
+        return data, width, height
+    raise ValueError(
+        f"cannot render page within {MAX_IMAGE_EDGE} px and {MAX_IMAGE_BYTES} bytes"
+    )
+
+
+def render_crop(
+    pdf: str | os.PathLike[str],
+    page: int,
+    out: str | os.PathLike[str],
+    renderer: str | None = None,
+) -> dict[str, Any]:
+    """Renders one PDF page as a PNG within the vision size limits."""
+    _renderer_name(renderer)
+    source = Path(pdf)
+    if not source.is_file():
+        raise ValueError(f"PDF not found: {source}")
+    if page < 1:
+        raise ValueError(f"invalid page: {page} (pages start at 1)")
+    module = _renderer()
+    try:
+        document = module.open(str(source))
+    except Exception as exc:
+        raise ValueError(f"cannot open PDF {source}: {_short(exc)}") from exc
+    try:
+        count = int(document.page_count)
+        if page > count:
+            raise ValueError(f"invalid page {page}: PDF has {count} page(s)")
+        data, width, height = _render_png(module, document[page - 1])
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"cannot render page {page}: {_short(exc)}") from exc
+    finally:
+        document.close()
+    target = Path(out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return {
+        "pdf": str(source),
+        "page": page,
+        "out": str(target),
+        "renderer": RENDERER_NAME,
+        "width": width,
+        "height": height,
+        "bytes": len(data),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     digest_command = commands.add_parser("digest", help="inventory a directory")
     digest_command.add_argument("source")
     digest_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
+    render_command = commands.add_parser(
+        "render_crop", help="render one PDF page to a bounded PNG"
+    )
+    render_command.add_argument("pdf")
+    render_command.add_argument("--page", type=int, required=True)
+    render_command.add_argument("--out", required=True)
+    render_command.add_argument("--renderer", default=None)
     args = parser.parse_args(argv)
     try:
-        view = digest(args.source, args.tools_dir)
+        if args.command == "render_crop":
+            view = render_crop(args.pdf, args.page, args.out, args.renderer)
+        else:
+            view = digest(args.source, args.tools_dir)
     except (OSError, ValueError) as exc:
         print(f"ple_dataplane: {exc}", file=sys.stderr)
         return 2

@@ -1,6 +1,11 @@
 name: Harness checks
 
-on: pull_request
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -33,3 +38,14 @@ jobs:
       - run: uv run --locked ruff format --check .
       - run: uv run --locked python tools/validate_ple_repo.py
       - run: uv run --locked pytest -v
+
+  versioning:
+    needs: [checks]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    uses: maziazi-labs/ci-templates/.github/workflows/cd-versioning.yml@v1.6.0
+    with:
+      use-self-hosted: ${{ vars.USE_SELF_HOSTED_RUNNER == 'true' }}

@@ -1525,7 +1525,7 @@ def test_solve_does_not_charge_reported_usage_from_the_result_event(monkeypatch)
     with scripted_upstream([{"status": 200, "body": reply}]) as srv:
         env_for_neon(monkeypatch, srv.server_port)
 
-        async def fake_run_process(argv, session, *, env, cwd, on_line, **kwargs):
+        async def fake_run_hermes(argv, session, *, env, cwd, on_line, **kwargs):
             config = json.loads((Path(cwd) / "config.yaml").read_text())
             base = config["providers"][serve.OPENAI_PROVIDER]["base_url"]
             status, _ = await asyncio.to_thread(
@@ -1544,9 +1544,9 @@ def test_solve_does_not_charge_reported_usage_from_the_result_event(monkeypatch)
                     }
                 ).encode()
             )
-            return SimpleNamespace(code=0)
+            return serve.taskbridge.Finished(0, "")
 
-        monkeypatch.setattr(serve.taskbridge, "run_process", fake_run_process)
+        monkeypatch.setattr(serve, "_run_hermes", fake_run_hermes)
         session = UsageSession()
         assert asyncio.run(serve.solve(session)) == "done"
     assert session.calls == [

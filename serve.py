@@ -1407,26 +1407,6 @@ async def solve(session: taskbridge.Session) -> str:
     Returns:
       The final message produced by Hermes.
     """
-    with tempfile.TemporaryDirectory(
-        prefix="hermes-", ignore_cleanup_errors=True
-    ) as scratch:
-        home = pathlib.Path(scratch)
-        shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
-        # hermes saves long command output to a local file and points the model at
-        # it, but the model's file tools read the task container. A file at that
-        # directory's path turns this off.
-        (home / "cache").mkdir()
-        (home / "cache" / "terminal-output").touch()
-        query = home / "task.md"
-        query.write_text(session.instruction)
-        with ModelRelay(session, os.environ.get(PROFILE_ENV, "MEMO")) as model_relay:
-            provider, model, model_env = model_provider(model_relay)
-            async with taskbridge.Relay(session) as relay:
-                # written as JSON, which is valid YAML, so serve.py does not need PyYAML
-                (home / "config.yaml").write_text(
-                    json.dumps(
-                        hermes_config(session, relay, model, model_relay),
-                        indent=2,
     started = time.monotonic()
     limits = getattr(session, "limits", None)
     total = limits.get("agent_timeout_sec") if isinstance(limits, dict) else None
@@ -1450,7 +1430,9 @@ async def solve(session: taskbridge.Session) -> str:
             (home / "cache" / "terminal-output").touch()
             query = home / "task.md"
             query.write_text(session.instruction)
-            with ModelRelay(os.environ.get(PROFILE_ENV, "MEMO")) as model_relay:
+            with ModelRelay(
+                session, os.environ.get(PROFILE_ENV, "MEMO")
+            ) as model_relay:
                 provider, model, model_env = model_provider(model_relay)
                 async with taskbridge.Relay(session) as relay:
                     # written as JSON, which is valid YAML, so serve.py does not need PyYAML

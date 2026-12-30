@@ -1,0 +1,738 @@
+"""Contract tests for the loopback model relay and provider policy."""
+
+import json
+import threading
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import pytest
+
+import serve
+
+UPSTREAM_KEY = "upstream-secret"
+ANTHROPIC_KEY = "anthropic-upstream-secret"
+OPENAI_KEY = "openai-upstream-secret"
+MODEL = "gemini-4-neon"
+FORBIDDEN = (
+    "thinkingBudget",
+    "cache_control",
+    "web_search_options",
+    "google_search",
+    "code_execution",
+)
+
+
+class Upstream(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers["Content-Length"])
+        payload = json.loads(self.rfile.read(length))
+        self.server.calls.append(
+            {
+                "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+                "payload": payload,
+            }
+        )
+        body = self.server.reply
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@contextmanager
+def upstream():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    server.calls = []
+    server.reply = b'{"choices":[{"message":{"content":"ok"}}]}'
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture
+def mock_upstream():
+    with upstream() as server:
+        yield server
+
+
+def post(relay, path, payload, *, token=None, headers=None):
+    parts = urlsplit(relay.url)
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    fields = {"Content-Type": "application/json"}
+    if token is not None:
+        fields["Authorization"] = f"Bearer {token}"
+    fields.update(headers or {})
+    with closing(HTTPConnection(parts.hostname, parts.port, timeout=5)) as client:
+        client.request("POST", path, body, fields)
+        with client.getresponse() as response:
+            return response.status, response.read()
+
+
+def all_keys(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield key
+            yield from all_keys(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from all_keys(child)
+
+
+def env_for_neon(monkeypatch, port, model=MODEL, **extra):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("MEMO_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("DESIGN_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("SEND_REASONING_EFFORT", raising=False)
+    monkeypatch.setenv("MODEL_NAME", model)
+    monkeypatch.setenv("MODEL_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    monkeypatch.setenv("MODEL_API_KEY", UPSTREAM_KEY)
+    for name, value in extra.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize(
+    "profile,expected_effort",
+    [("MEMO", "medium"), ("DESIGN", "high"), ("HYBRID", "high")],
+)
+def test_neon_captures_exact_payload_per_profile(
+    monkeypatch, mock_upstream, profile, expected_effort
+):
+    env_for_neon(monkeypatch, mock_upstream.server_port)
+    request = {
+        "model": "some-other-model",
+        "messages": [
+            {"role": "system", "content": "You are Hermes."},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Solve it",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+        ],
+        "reasoning_effort": "low",
+        "thinkingBudget": 4096,
+        "cache_control": {"type": "ephemeral"},
+        "web_search_options": {"search_context_size": "high"},
+        "google_search": {"enabled": True},
+        "code_execution": {"enabled": True},
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Run a command",
+                    "parameters": {"type": "object"},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {},
+                    "google_search": {"enabled": True},
+                },
+            },
+            {"type": "web_search_preview"},
+            {"type": "google_search"},
+            {"type": "code_execution"},
+        ],
+        "max_tokens": 999_999,
+    }
+    expected = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": "You are Hermes."},
+            {"role": "user", "content": [{"type": "text", "text": "Solve it"}]},
+        ],
+        "reasoning_effort": expected_effort,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Run a command",
+                    "parameters": {"type": "object"},
+                },
+            },
+            {
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {}},
+            },
+        ],
+        "max_tokens": 32_768,
+    }
+    with serve.ModelRelay(profile=profile) as relay:
+        status, _ = post(relay, "/v1/chat/completions", request, token=relay.token)
+    assert status == 200
+    [(call,)] = [mock_upstream.calls]
+    assert call["path"] == "/v1/chat/completions"
+    assert call["headers"]["authorization"] == f"Bearer {UPSTREAM_KEY}"
+    assert call["payload"] == expected
+    assert not set(all_keys(call["payload"])) & set(FORBIDDEN)
+
+
+def test_neon_model_alias_selects_neon_defaults(monkeypatch, mock_upstream):
+    env_for_neon(
+        monkeypatch,
+        mock_upstream.server_port,
+        model="google-cloud/gemini-4-neon",
+    )
+    with serve.ModelRelay(profile="MEMO") as relay:
+        assert relay.kind == "neon"
+        assert relay.context_length == 512_000
+        assert relay.max_output_tokens == 32_768
+
+
+def test_profile_effort_env_overrides(monkeypatch, mock_upstream):
+    env_for_neon(
+        monkeypatch,
+        mock_upstream.server_port,
+        MEMO_REASONING_EFFORT="low",
+        DESIGN_REASONING_EFFORT="xhigh",
+    )
+    for profile, expected in [("MEMO", "low"), ("DESIGN", "xhigh")]:
+        with serve.ModelRelay(profile=profile) as relay:
+            post(
+                relay,
+                "/v1/chat/completions",
+                {"model": MODEL, "messages": []},
+                token=relay.token,
+            )
+        assert mock_upstream.calls[-1]["payload"]["reasoning_effort"] == expected
+
+
+@pytest.mark.parametrize(
+    "profile,expected_effort", [("DESIGN", "high"), ("HYBRID", "high")]
+)
+def test_hermes_compression_and_delegation_share_loopback(
+    monkeypatch, mock_upstream, profile, expected_effort
+):
+    env_for_neon(monkeypatch, mock_upstream.server_port)
+    with serve.ModelRelay(profile=profile) as relay:
+        provider, model, model_env = serve.model_provider(relay)
+        route = serve.summary_route(relay)
+        config = serve.hermes_config(
+            SimpleNamespace(workdir="/app", mcp_servers=[]),
+            None,
+            model,
+            relay,
+        )
+        assert config["providers"][provider]["base_url"] == relay.url + "/v1"
+        assert route["base_url"] == relay.url + "/v1"
+        assert route["provider"] == "custom"
+        assert model_env[route["key_env"]] == relay.token
+        assert model_env[serve.OPENAI_KEY_ENV] == relay.token
+        assert UPSTREAM_KEY not in model_env.values()
+        assert UPSTREAM_KEY not in json.dumps(config)
+        assert serve.NATIVE_THINKING_ENV not in model_env
+        assert config["model"]["context_length"] == 512_000
+        assert config["providers"][provider]["context_length"] == 512_000
+        assert route["context_length"] == 512_000
+        assert config["agent"]["reasoning_effort"] == expected_effort
+        # Delegated children inherit the loopback provider, never a direct URL.
+        delegation = config["delegation"]
+        assert "base_url" not in delegation and "api_key" not in delegation
+        main_url = config["providers"][provider]["base_url"]
+        status, _ = post(
+            relay,
+            "/v1/chat/completions",
+            {"model": MODEL, "messages": [{"role": "user", "content": "main"}]},
+            token=model_env[serve.OPENAI_KEY_ENV],
+        )
+        assert status == 200
+        assert main_url == route["base_url"]
+        route_key = model_env[route["key_env"]]
+        status, _ = post(
+            relay,
+            "/v1/chat/completions",
+            {"model": MODEL, "messages": [{"role": "user", "content": "compress"}]},
+            token=route_key,
+        )
+        assert status == 200
+    assert [c["payload"]["reasoning_effort"] for c in mock_upstream.calls] == [
+        expected_effort,
+        expected_effort,
+    ]
+    assert all(c["payload"]["model"] == MODEL for c in mock_upstream.calls)
+
+
+@pytest.mark.parametrize("flag", ["0", None])
+def test_custom_provider_strips_unsupported_and_default_effort(
+    monkeypatch, mock_upstream, flag
+):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setenv("MODEL_NAME", "custom-model")
+    monkeypatch.setenv(
+        "MODEL_BASE_URL", f"http://127.0.0.1:{mock_upstream.server_port}/v1"
+    )
+    monkeypatch.setenv("MODEL_API_KEY", UPSTREAM_KEY)
+    monkeypatch.setenv("MODEL_CONTEXT_LENGTH", "131072")
+    monkeypatch.setenv("MODEL_MAX_TOKENS", "8192")
+    if flag is None:
+        monkeypatch.delenv("SEND_REASONING_EFFORT", raising=False)
+    else:
+        monkeypatch.setenv("SEND_REASONING_EFFORT", flag)
+    monkeypatch.setenv("DESIGN_REASONING_EFFORT", "high")
+    request = {
+        "model": "custom-model",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "hello",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+        ],
+        "reasoning_effort": "high",
+        "thinkingBudget": 1024,
+        "thinking": {"type": "enabled"},
+        "reasoning": {"effort": "high"},
+        "budget_tokens": 1024,
+        "cache_control": {"type": "ephemeral"},
+        "web_search_options": {},
+        "google_search": {},
+        "code_execution": {},
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "bash", "parameters": {}},
+            },
+            {"type": "web_search_preview"},
+        ],
+        "max_tokens": 50_000,
+    }
+    with serve.ModelRelay(profile="DESIGN") as relay:
+        provider, model, model_env = serve.model_provider(relay)
+        route = serve.summary_route(relay)
+        config = serve.hermes_config(
+            SimpleNamespace(workdir="/app", mcp_servers=[]),
+            None,
+            model,
+            relay,
+        )
+        assert config["model"]["context_length"] == 131_072
+        assert config["providers"][provider]["context_length"] == 131_072
+        assert route["context_length"] == 131_072
+        assert model_env[serve.OPENAI_KEY_ENV] == relay.token
+        assert UPSTREAM_KEY not in model_env.values()
+        assert relay.max_output_tokens == 8192
+        status, _ = post(relay, "/v1/chat/completions", request, token=relay.token)
+    assert status == 200
+    payload = mock_upstream.calls[0]["payload"]
+    assert payload["model"] == "custom-model"
+    assert payload["max_tokens"] == 8192
+    assert payload["tools"] == [
+        {"type": "function", "function": {"name": "bash", "parameters": {}}}
+    ]
+    assert "reasoning_effort" not in payload
+    assert "thinking" not in payload and "reasoning" not in payload
+    assert not set(all_keys(payload)) & set(FORBIDDEN)
+    assert "budget_tokens" not in set(all_keys(payload))
+
+
+def test_custom_send_reasoning_effort_enabled(monkeypatch, mock_upstream):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setenv("MODEL_NAME", "custom-model")
+    monkeypatch.setenv(
+        "MODEL_BASE_URL", f"http://127.0.0.1:{mock_upstream.server_port}/v1"
+    )
+    monkeypatch.setenv("MODEL_API_KEY", UPSTREAM_KEY)
+    monkeypatch.setenv("SEND_REASONING_EFFORT", "1")
+    monkeypatch.delenv("MODEL_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("MODEL_CONTEXT_LENGTH", raising=False)
+    with serve.ModelRelay(profile="DESIGN") as relay:
+        post(
+            relay,
+            "/v1/chat/completions",
+            {"model": "custom-model", "messages": []},
+            token=relay.token,
+        )
+    payload = mock_upstream.calls[0]["payload"]
+    assert payload["reasoning_effort"] == "high"
+    assert "max_tokens" not in payload
+
+
+def test_blocked_calls_never_reach_upstream(monkeypatch, mock_upstream):
+    env_for_neon(monkeypatch, mock_upstream.server_port)
+    with serve.ModelRelay(profile="MEMO") as relay:
+        assert post(relay, "/v1/chat/completions", {})[0] == 401
+        assert post(relay, "/v1/chat/completions", {}, token="wrong")[0] == 401
+        assert post(relay, "/v1/chat/completions", b"{", token=relay.token)[0] == 400
+        assert post(relay, "/v1/chat/completions", [], token=relay.token)[0] == 400
+        assert post(relay, "/other", {"model": MODEL}, token=relay.token)[0] == 404
+        assert (
+            post(relay, "/v1/messages", {"model": MODEL}, token=relay.token)[0] == 404
+        )
+        assert (
+            post(
+                relay,
+                "/v1/chat/completions",
+                b'{"model": "x", "messages": [], "temperature": NaN}',
+                token=relay.token,
+            )[0]
+            == 400
+        )
+    assert mock_upstream.calls == []
+
+
+def test_missing_upstream_is_a_local_error(monkeypatch, mock_upstream):
+    env_for_neon(monkeypatch, mock_upstream.server_port)
+    monkeypatch.delenv("MODEL_BASE_URL")
+    with serve.ModelRelay(profile="MEMO") as relay:
+        status, _ = post(
+            relay,
+            "/v1/chat/completions",
+            {"model": MODEL, "messages": []},
+            token=relay.token,
+        )
+    assert status == 502
+    assert mock_upstream.calls == []
+
+
+def test_anthropic_fixture(monkeypatch, mock_upstream):
+    port = mock_upstream.server_port
+    monkeypatch.setenv("MODEL_NAME", "claude-opus-5-5")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
+    monkeypatch.setenv("MODEL_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    monkeypatch.setenv("MODEL_API_KEY", OPENAI_KEY)
+    monkeypatch.delenv("DESIGN_REASONING_EFFORT", raising=False)
+    with serve.ModelRelay(profile="DESIGN") as relay:
+        provider, model, model_env = serve.model_provider(relay)
+        route = serve.summary_route(relay)
+        config = serve.hermes_config(
+            SimpleNamespace(workdir="/app", mcp_servers=[]),
+            None,
+            model,
+            relay,
+        )
+        assert provider == "anthropic"
+        assert model["providers"]["anthropic"]["context_length"] == 1_000_000
+        assert model_env[serve.NATIVE_THINKING_ENV] == relay.url
+        assert model_env["ANTHROPIC_BASE_URL"] == relay.url
+        assert model_env["ANTHROPIC_API_KEY"] == relay.token
+        assert model_env[serve.OPENAI_KEY_ENV] == relay.token
+        assert ANTHROPIC_KEY not in json.dumps(config)
+        assert ANTHROPIC_KEY not in model_env.values()
+        assert OPENAI_KEY not in model_env.values()
+        assert route["base_url"] == relay.url + "/v1"
+
+        messages = {
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "system": "You are Hermes.",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 1,
+            "top_p": 0.9,
+            "top_k": 5,
+            "budget_tokens": 8000,
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "tool_choice": {"type": "any"},
+            "tools": [
+                {
+                    "name": "bash",
+                    "description": "Run",
+                    "input_schema": {"type": "object"},
+                },
+                {"type": "web_search_20250305", "name": "web_search"},
+            ],
+        }
+        status, _ = post(
+            relay,
+            "/v1/messages",
+            messages,
+            headers={
+                "x-api-key": relay.token,
+                "anthropic-version": "2023-06-01",
+            },
+        )
+        assert status == 200
+        native = mock_upstream.calls[-1]
+        assert native["path"] == "/v1/messages"
+        assert native["headers"]["x-api-key"] == ANTHROPIC_KEY
+        assert native["headers"]["anthropic-version"] == "2023-06-01"
+        assert relay.token not in json.dumps(native["headers"])
+        body = native["payload"]
+        assert body["model"] == "claude-opus-5-5"
+        assert body["tools"] == [
+            {
+                "name": "bash",
+                "description": "Run",
+                "input_schema": {"type": "object"},
+            }
+        ]
+        for field in ("temperature", "top_p", "top_k", "budget_tokens"):
+            assert field not in set(all_keys(body))
+        assert "thinking" not in body and "tool_choice" not in body
+        assert body["system"] == [
+            {
+                "type": "text",
+                "text": "You are Hermes.",
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        assert body["messages"] == [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "hi",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+        ]
+
+        compression = {
+            "model": "claude-opus-5-5",
+            "messages": [
+                {"role": "system", "content": "Summarize."},
+                {"role": "user", "content": "long conversation"},
+            ],
+            "temperature": 0.3,
+            "top_p": 0.9,
+            "top_k": 3,
+            "budget_tokens": 100,
+            "tool_choice": "required",
+            "reasoning_effort": "low",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "bash", "parameters": {}},
+                },
+                {"type": "web_search_preview"},
+            ],
+        }
+        status, _ = post(relay, "/v1/chat/completions", compression, token=relay.token)
+        assert status == 200
+        route_call = mock_upstream.calls[-1]
+        assert route_call["path"] == "/v1/chat/completions"
+        assert route_call["headers"]["authorization"] == f"Bearer {OPENAI_KEY}"
+        body = route_call["payload"]
+        assert body["reasoning_effort"] == "high"
+        assert body["tools"] == [
+            {
+                "type": "function",
+                "function": {"name": "bash", "parameters": {}},
+            }
+        ]
+        for field in ("temperature", "top_p", "top_k", "budget_tokens"):
+            assert field not in set(all_keys(body))
+        assert "tool_choice" not in body
+        assert body["messages"] == [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Summarize.",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "long conversation",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+        ]
+
+
+@pytest.mark.parametrize("kind", ["neon", "custom"])
+def test_local_tool_schema_and_history_are_not_mutated(
+    monkeypatch, mock_upstream, kind
+):
+    if kind == "neon":
+        env_for_neon(monkeypatch, mock_upstream.server_port)
+        model = MODEL
+    else:
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+        monkeypatch.setenv("MODEL_NAME", "custom-model")
+        monkeypatch.setenv(
+            "MODEL_BASE_URL",
+            f"http://127.0.0.1:{mock_upstream.server_port}/v1",
+        )
+        monkeypatch.setenv("MODEL_API_KEY", UPSTREAM_KEY)
+        monkeypatch.delenv("SEND_REASONING_EFFORT", raising=False)
+        monkeypatch.setenv("MODEL_MAX_TOKENS", "8192")
+        model = "custom-model"
+    schema = {
+        "type": "object",
+        "properties": {
+            "reasoning": {"type": "string"},
+            "thinking": {"type": "boolean"},
+            "temperature": {"type": "number"},
+            "top_k": {"type": "integer"},
+            "q": {"type": "string"},
+        },
+        "required": ["reasoning", "thinking", "temperature", "top_k", "q"],
+    }
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "memo_tool",
+            "description": "Keep schema",
+            "parameters": schema,
+        },
+    }
+    arguments = json.dumps({"reasoning": "keep", "temperature": 20, "top_k": 3})
+    request = {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "look"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "memo_tool",
+                            "arguments": arguments,
+                        },
+                    }
+                ],
+            },
+        ],
+        "tools": [tool, {"type": "web_search_preview"}],
+        "thinkingBudget": 100,
+        "web_search_options": {},
+        "google_search": {},
+        "code_execution": {},
+        "cache_control": {"type": "ephemeral"},
+        "reasoning": {"effort": "low"},
+        "thinking": {"type": "enabled"},
+    }
+    with serve.ModelRelay(profile="MEMO") as relay:
+        status, _ = post(relay, "/v1/chat/completions", request, token=relay.token)
+    assert status == 200
+    payload = mock_upstream.calls[-1]["payload"]
+    assert payload["tools"] == [tool]
+    assert payload["tools"][0]["function"]["parameters"] == schema
+    assert payload["messages"][1]["tool_calls"][0]["function"]["arguments"] == arguments
+    assert not set(payload) & set(FORBIDDEN)
+    assert "thinking" not in payload and "reasoning" not in payload
+
+
+def test_anthropic_tool_schema_and_tool_use_input_are_not_mutated(
+    monkeypatch, mock_upstream
+):
+    port = mock_upstream.server_port
+    monkeypatch.setenv("MODEL_NAME", "claude-opus-5-5")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
+    monkeypatch.setenv("MODEL_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    monkeypatch.setenv("MODEL_API_KEY", OPENAI_KEY)
+    monkeypatch.delenv("DESIGN_REASONING_EFFORT", raising=False)
+    schema = {
+        "type": "object",
+        "properties": {
+            "temperature": {"type": "number"},
+            "top_k": {"type": "integer"},
+            "city": {"type": "string"},
+        },
+        "required": ["temperature"],
+    }
+    tool_use_input = {"temperature": 20, "top_k": 3}
+    tool = {
+        "name": "weather",
+        "description": "Weather",
+        "input_schema": schema,
+    }
+    request = {
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "weather?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "weather",
+                        "input": tool_use_input,
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "sunny",
+                    }
+                ],
+            },
+        ],
+        "tools": [tool, {"type": "web_search_20250305", "name": "web_search"}],
+        "temperature": 0.5,
+        "top_p": 0.9,
+        "top_k": 5,
+        "budget_tokens": 100,
+        "thinking": {"type": "enabled", "budget_tokens": 100},
+        "tool_choice": {"type": "any"},
+    }
+    with serve.ModelRelay(profile="DESIGN") as relay:
+        status, _ = post(
+            relay,
+            "/v1/messages",
+            request,
+            headers={
+                "x-api-key": relay.token,
+                "anthropic-version": "2023-06-01",
+            },
+        )
+    assert status == 200
+    body = mock_upstream.calls[-1]["payload"]
+    assert body["tools"] == [tool]
+    assert body["tools"][0]["input_schema"] == schema
+    assert body["messages"][1]["content"][0]["input"] == tool_use_input
+    for field in (
+        "temperature",
+        "top_p",
+        "top_k",
+        "budget_tokens",
+        "thinking",
+        "tool_choice",
+    ):
+        assert field not in body
+
+
+def test_submission_installs_thinking_patch():
+    manifest = Path(__file__).resolve().parents[1] / "submission.yaml"
+    assert "thinking_patch.py /opt/harness/hermes" in manifest.read_text()

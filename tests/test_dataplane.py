@@ -525,3 +525,257 @@ def test_pdf_optional_pymupdf_path(tmp_path, monkeypatch):
     assert [rule["text"] for rule in parsed.rules] == ["From pymupdf"]
     assert parsed.flags == []
     assert document.closed is True
+
+
+def run_snapshot(action, label, source, tools, snapshots):
+    command = [
+        sys.executable,
+        str(SCRIPT),
+        "snapshot",
+        action,
+        label,
+        "--tools-dir",
+        str(tools),
+        "--snapshots-dir",
+        str(snapshots),
+    ]
+    if source is not None:
+        command += ["--source", str(source)]
+    return subprocess.run(command, capture_output=True, check=False)
+
+
+def test_snapshot_round_trip_restores_changed_deleted_and_removes_orphans(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "keep.txt").write_text("keep\n")
+    (source / "change.txt").write_text("original change\n")
+    (source / "delete.txt").write_text("original delete\n")
+    (source / "nested").mkdir()
+    (source / "nested" / "input.txt").write_text("nested\n")
+    tools = tmp_path / "tools"
+    snapshots = tmp_path / "snapshots"
+    assert run_digest(source, tools).returncode == 0
+    before = hash_files(source)
+
+    saved = run_snapshot("save", "pre_gate", source, tools, snapshots)
+    assert saved.returncode == 0, saved.stderr.decode()
+    assert hash_files(source) == before
+
+    (source / "change.txt").write_text("mutated\n")
+    (source / "delete.txt").unlink()
+    (source / "orphan.txt").write_text("orphan\n")
+    (source / "nested" / "new").mkdir()
+    (source / "nested" / "new" / "orphan2.txt").write_text("orphan2\n")
+
+    restored = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert restored.returncode == 0, restored.stderr.decode()
+    summary = json.loads(restored.stdout)
+    assert summary["verified"] is True
+    assert summary["restored"] == ["change.txt", "delete.txt"]
+    assert summary["removed"] == ["nested/new/orphan2.txt", "orphan.txt"]
+    assert summary["backed_up"] == [
+        "change.txt",
+        "nested/new/orphan2.txt",
+        "orphan.txt",
+    ]
+    assert hash_files(source) == before
+    backup = snapshots / "_originals" / "pre_gate"
+    assert (backup / "change.txt").read_text() == "mutated\n"
+    assert (backup / "orphan.txt").read_text() == "orphan\n"
+    assert not (backup / "delete.txt").exists()
+
+    repeated = run_snapshot("restore", "pre_gate", None, tools, snapshots)
+    assert repeated.returncode == 0, repeated.stderr.decode()
+    repeated_summary = json.loads(repeated.stdout)
+    assert repeated_summary["restored"] == []
+    assert repeated_summary["removed"] == []
+    assert repeated_summary["backed_up"] == []
+    assert hash_files(source) == before
+    assert (backup / "change.txt").read_text() == "mutated\n"
+
+
+def test_snapshot_stores_only_changed_files_and_records_deleted(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "a.txt").write_text("alpha\n")
+    (source / "b.txt").write_text("beta\n")
+    (source / "c.txt").write_text("gamma\n")
+    tools = tmp_path / "tools"
+    snapshots = tmp_path / "snapshots"
+    assert run_digest(source, tools).returncode == 0
+
+    (source / "a.txt").write_text("alpha saved\n")
+    (source / "b.txt").unlink()
+    (source / "new.txt").write_text("new saved\n")
+    saved_state = hash_files(source)
+
+    saved = run_snapshot("save", "pre_gate", source, tools, snapshots)
+    assert saved.returncode == 0, saved.stderr.decode()
+    assert hash_files(source) == saved_state
+
+    snapshot_dir = snapshots / "pre_gate"
+    assert sorted(path.name for path in snapshot_dir.iterdir()) == [
+        "files",
+        "manifest.json",
+    ]
+    stored_files = sorted(
+        path.relative_to(snapshot_dir / "files").as_posix()
+        for path in (snapshot_dir / "files").rglob("*")
+        if path.is_file()
+    )
+    assert stored_files == ["a.txt", "new.txt"]
+    manifest = json.loads((snapshot_dir / "manifest.json").read_text())
+    assert manifest["label"] == "pre_gate"
+    assert manifest["root"] == str(source.resolve())
+    assert manifest["files"] == saved_state
+    assert manifest["stored"] == {
+        "a.txt": saved_state["a.txt"],
+        "new.txt": saved_state["new.txt"],
+    }
+    assert manifest["deleted"] == ["b.txt"]
+
+    (source / "a.txt").write_text("alpha mutated\n")
+    (source / "c.txt").unlink()
+    (source / "new.txt").unlink()
+    (source / "orphan.txt").write_text("orphan\n")
+
+    restored = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert restored.returncode == 0, restored.stderr.decode()
+    assert hash_files(source) == saved_state
+    assert not (source / "b.txt").exists()
+    assert not (source / "orphan.txt").exists()
+    repeated = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert repeated.returncode == 0, repeated.stderr.decode()
+    assert hash_files(source) == saved_state
+
+
+def test_snapshot_rejects_corrupt_manifest_and_tampered_files_before_mutation(
+    tmp_path,
+):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "a.txt").write_text("alpha\n")
+    (source / "b.txt").write_text("beta\n")
+    tools = tmp_path / "tools"
+    snapshots = tmp_path / "snapshots"
+    assert run_digest(source, tools).returncode == 0
+    (source / "a.txt").write_text("alpha saved\n")
+    assert run_snapshot("save", "pre_gate", source, tools, snapshots).returncode == 0
+    manifest_path = snapshots / "pre_gate" / "manifest.json"
+    good_manifest = manifest_path.read_text()
+
+    (source / "a.txt").write_text("alpha mutated\n")
+    (source / "orphan.txt").write_text("orphan\n")
+    mutated = hash_files(source)
+
+    manifest_path.write_text("{not json")
+    corrupt = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert corrupt.returncode == 2
+    assert "corrupt manifest" in corrupt.stderr.decode()
+    assert hash_files(source) == mutated
+
+    tampered = json.loads(good_manifest)
+    tampered["stored"]["a.txt"] = "0" * 64
+    manifest_path.write_text(json.dumps(tampered))
+    mismatch = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert mismatch.returncode == 2
+    assert "stored hash mismatch" in mismatch.stderr.decode()
+    assert hash_files(source) == mutated
+
+    manifest_path.write_text(good_manifest)
+    blob = snapshots / "pre_gate" / "files" / "a.txt"
+    blob.write_text("tampered blob\n")
+    bad_blob = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert bad_blob.returncode == 2
+    assert "hash mismatch" in bad_blob.stderr.decode()
+    assert hash_files(source) == mutated
+    assert not (snapshots / "_originals" / "pre_gate").exists()
+
+    blob.write_text("alpha saved\n")
+    ok = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert ok.returncode == 0, ok.stderr.decode()
+    assert (source / "a.txt").read_text() == "alpha saved\n"
+    assert not (source / "orphan.txt").exists()
+
+
+def test_snapshot_rejects_traversal_and_symlink_escape_before_mutation(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "a.txt").write_text("alpha\n")
+    tools = tmp_path / "tools"
+    snapshots = tmp_path / "snapshots"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "target.txt").write_text("outside\n")
+    outside_before = hash_files(outside)
+    assert run_digest(source, tools).returncode == 0
+    (source / "a.txt").write_text("alpha saved\n")
+    assert run_snapshot("save", "pre_gate", source, tools, snapshots).returncode == 0
+    manifest_path = snapshots / "pre_gate" / "manifest.json"
+    good_manifest = manifest_path.read_text()
+
+    (source / "a.txt").write_text("mutated\n")
+    (source / "orphan.txt").write_text("orphan\n")
+    mutated = hash_files(source)
+
+    traversal = json.loads(good_manifest)
+    traversal["files"]["../escape.txt"] = "0" * 64
+    manifest_path.write_text(json.dumps(traversal))
+    rejected = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert rejected.returncode == 2
+    assert "unsafe path" in rejected.stderr.decode()
+    assert hash_files(source) == mutated
+    assert not (tmp_path / "escape.txt").exists()
+
+    manifest_path.write_text(good_manifest)
+    (source / "escape").symlink_to(outside, target_is_directory=True)
+    escaped = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert escaped.returncode == 2
+    assert "symlink escapes root" in escaped.stderr.decode()
+    assert hash_files(source) == mutated
+    assert hash_files(outside) == outside_before
+    assert not (snapshots / "_originals" / "pre_gate").exists()
+
+    (source / "escape").unlink()
+    (source / "a.txt").unlink()
+    (source / "a.txt").symlink_to(outside / "target.txt")
+    linked_target = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert linked_target.returncode == 2
+    assert "symlink" in linked_target.stderr.decode()
+    assert (source / "orphan.txt").exists()
+    assert hash_files(outside) == outside_before
+
+    (source / "a.txt").unlink()
+    (source / "a.txt").write_text("mutated\n")
+    blob = snapshots / "pre_gate" / "files" / "a.txt"
+    blob.unlink()
+    blob.symlink_to(outside / "target.txt")
+    linked_blob = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert linked_blob.returncode == 2
+    assert "symlink" in linked_blob.stderr.decode()
+    assert hash_files(source) == mutated
+    assert hash_files(outside) == outside_before
+
+
+def test_snapshot_rejects_unsafe_labels_and_missing_baseline(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "a.txt").write_text("alpha\n")
+    tools = tmp_path / "tools"
+    snapshots = tmp_path / "snapshots"
+
+    missing = run_snapshot("save", "pre_gate", source, tools, snapshots)
+    assert missing.returncode == 2
+    assert "missing baseline hashes" in missing.stderr.decode()
+    assert not snapshots.exists()
+
+    assert run_digest(source, tools).returncode == 0
+    for label in ("../escape", "a/b", "..", ".hidden"):
+        saved = run_snapshot("save", label, source, tools, snapshots)
+        restored = run_snapshot("restore", label, source, tools, snapshots)
+        assert saved.returncode == 2
+        assert restored.returncode == 2
+        assert "invalid snapshot label" in saved.stderr.decode()
+        assert "invalid snapshot label" in restored.stderr.decode()
+    assert not (tmp_path / "escape").exists()
+    assert not (snapshots / "escape").exists()

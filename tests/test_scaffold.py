@@ -9,19 +9,28 @@ from tools.compare_runs import compare
 
 def test_neon_config(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("MEMO_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("DESIGN_REASONING_EFFORT", raising=False)
     monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
     monkeypatch.setenv("MODEL_BASE_URL", "http://localhost:4000/v1")
     monkeypatch.setenv("MODEL_API_KEY", "fake-secret")
-    provider, model, env = serve.model_provider()
-    cfg = serve.hermes_config(
-        SimpleNamespace(workdir="/app", mcp_servers=[]), None, model
-    )
-    assert (
-        cfg["providers"][provider]["base_url"]
-        == cfg["auxiliary"]["compression"]["base_url"]
-    )
-    assert env[serve.OPENAI_KEY_ENV] == "fake-secret" and "fake-secret" not in str(cfg)
-    assert "vision" in cfg["agent"]["disabled_toolsets"]
+    with serve.ModelRelay(profile="MEMO") as relay:
+        provider, model, env = serve.model_provider(relay)
+        cfg = serve.hermes_config(
+            SimpleNamespace(workdir="/app", mcp_servers=[]), None, model, relay
+        )
+        base_url = cfg["providers"][provider]["base_url"]
+        assert base_url == cfg["auxiliary"]["compression"]["base_url"]
+        assert base_url == relay.url + "/v1"
+        assert base_url.startswith("http://127.0.0.1:")
+        assert env[serve.OPENAI_KEY_ENV] == relay.token
+        assert "fake-secret" not in str(cfg) and "fake-secret" not in str(env)
+        assert cfg["model"]["context_length"] == 512_000
+        assert cfg["providers"][provider]["context_length"] == 512_000
+        assert cfg["auxiliary"]["compression"]["context_length"] == 512_000
+        assert cfg["agent"]["reasoning_effort"] == "medium"
+        assert serve.NATIVE_THINKING_ENV not in env
+        assert "vision" in cfg["agent"]["disabled_toolsets"]
 
 
 def test_event_stream():

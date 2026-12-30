@@ -1,5 +1,6 @@
 """Contract tests for the loopback model relay and provider policy."""
 
+import asyncio
 import json
 import threading
 from contextlib import closing, contextmanager
@@ -747,6 +748,9 @@ class ScriptedUpstream(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(length))
         index = len(self.server.calls)
         self.server.calls.append({"path": self.path, "payload": payload})
+        if self.server.gate is not None and index >= self.server.gated_from:
+            self.server.arrived.set()
+            self.server.gate.wait(timeout=5)
         step = self.server.script[min(index, len(self.server.script) - 1)]
         self.send_response(step.get("status", 200))
         if "chunks" in step:
@@ -771,10 +775,13 @@ class ScriptedUpstream(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def scripted_upstream(script):
+def scripted_upstream(script, gate=None, gated_from=0):
     server = ThreadingHTTPServer(("127.0.0.1", 0), ScriptedUpstream)
     server.calls = []
     server.script = list(script)
+    server.gate = gate
+    server.gated_from = gated_from
+    server.arrived = threading.Event()
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     )
@@ -1256,3 +1263,292 @@ def test_anthropic_stream_error_is_retried(monkeypatch):
     assert b"PARTIAL" not in body
     assert len(srv.calls) == 2
     assert clock.sleeps == [2]
+
+
+class UsageSession:
+    """Session double recording the usage reported by the model relay."""
+
+    def __init__(self):
+        self.calls = []
+        self.instruction = "solve it"
+        self.workdir = "/app"
+        self.mcp_servers = []
+        self.final_message = ""
+
+    def time_left(self):
+        return 30
+
+    async def usage(self, model, **fields):
+        self.calls.append((model, fields))
+
+
+def post_url(url, payload, key):
+    parts = urlsplit(url)
+    with closing(HTTPConnection(parts.hostname, parts.port, timeout=5)) as client:
+        client.request(
+            "POST",
+            parts.path,
+            json.dumps(payload).encode(),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        )
+        with client.getresponse() as response:
+            return response.status, response.read()
+
+
+def usage_reply(prompt=0, completion=0, **extra):
+    usage = {"prompt_tokens": prompt, "completion_tokens": completion, **extra}
+    return json.dumps({"choices": [], "usage": usage}).encode()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_openai_usage_counts_prompt_with_cached_and_completion_with_reasoning(
+    monkeypatch, stream
+):
+    usage = {
+        "prompt_tokens": 100,
+        "prompt_tokens_details": {"cached_tokens": 40},
+        "completion_tokens": 20,
+        "completion_tokens_details": {"reasoning_tokens": 5},
+        "total_tokens": 120,
+    }
+    if stream:
+        body = openai_sse(
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": usage},
+        )
+        step = {"status": 200, "chunks": [body]}
+    else:
+        body = json.dumps({"choices": [], "usage": usage}).encode()
+        step = {"status": 200, "body": body}
+    with scripted_upstream([step]) as srv:
+        env_for_neon(monkeypatch, srv.server_port)
+
+        async def scenario():
+            session = UsageSession()
+            with serve.ModelRelay(session, profile="MEMO") as relay:
+                status, _ = await asyncio.to_thread(
+                    post,
+                    relay,
+                    "/v1/chat/completions",
+                    {"model": MODEL, "messages": [], "stream": stream},
+                    token=relay.token,
+                )
+                return status, relay.ledger.total, session.calls
+
+        status, total, calls = asyncio.run(scenario())
+    assert status == 200
+    assert total == 120
+    assert calls == [
+        (
+            MODEL,
+            {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 40},
+        )
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_anthropic_usage_adds_input_cache_read_cache_creation_and_output(
+    monkeypatch, stream
+):
+    usage = {
+        "input_tokens": 100,
+        "cache_read_input_tokens": 40,
+        "cache_creation_input_tokens": 10,
+        "output_tokens": 20,
+    }
+    if stream:
+        body = anthropic_sse(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "m1",
+                    "role": "assistant",
+                    "content": [],
+                    "usage": {**usage, "output_tokens": 1},
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "hi"},
+            },
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 20},
+            },
+            {"type": "message_stop"},
+        )
+        step = {"status": 200, "chunks": [body]}
+    else:
+        body = json.dumps({"content": [], "usage": usage}).encode()
+        step = {"status": 200, "body": body}
+    with scripted_upstream([step]) as srv:
+        env_for_anthropic(monkeypatch, srv.server_port)
+
+        async def scenario():
+            session = UsageSession()
+            with serve.ModelRelay(session, profile="DESIGN") as relay:
+                status, _ = await asyncio.to_thread(
+                    post,
+                    relay,
+                    "/v1/messages",
+                    {
+                        "model": "claude-opus-5-5",
+                        "max_tokens": 1024,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": stream,
+                    },
+                    headers={
+                        "x-api-key": relay.token,
+                        "anthropic-version": "2023-06-01",
+                    },
+                )
+                return status, relay.ledger.total, session.calls
+
+        status, total, calls = asyncio.run(scenario())
+    assert status == 200
+    assert total == 170
+    assert calls == [
+        (
+            "claude-opus-5-5",
+            {"input_tokens": 150, "output_tokens": 20, "cache_read_tokens": 40},
+        )
+    ]
+
+
+def test_simultaneous_requests_near_the_cap_prevent_oversubscription(monkeypatch):
+    gate = threading.Event()
+    script = [
+        {"status": 200, "body": usage_reply(54_999_999)},
+        {"status": 200, "body": usage_reply(10)},
+        {"status": 200, "body": usage_reply(10)},
+    ]
+    with scripted_upstream(script, gate=gate, gated_from=1) as srv:
+        env_for_neon(monkeypatch, srv.server_port)
+
+        async def scenario():
+            session = UsageSession()
+            with serve.ModelRelay(session, profile="MEMO") as relay:
+                request = {"model": MODEL, "messages": []}
+                status, _ = await asyncio.to_thread(
+                    post, relay, "/v1/chat/completions", request, token=relay.token
+                )
+                assert status == 200
+                assert relay.ledger.total == 54_999_999
+                first = asyncio.create_task(
+                    asyncio.to_thread(
+                        post, relay, "/v1/chat/completions", request, token=relay.token
+                    )
+                )
+                assert await asyncio.to_thread(srv.arrived.wait, 5)
+                second_status, _ = await asyncio.to_thread(
+                    post, relay, "/v1/chat/completions", request, token=relay.token
+                )
+                gate.set()
+                first_status, _ = await first
+                return second_status, first_status, relay.ledger.total, session.calls
+
+        second_status, first_status, total, calls = asyncio.run(scenario())
+    assert second_status == 403
+    assert first_status == 200
+    assert len(srv.calls) == 2
+    assert total == 55_000_009
+    assert len(calls) == 2
+
+
+def test_exploration_brake_preserves_repair_path_and_hard_brake_blocks_all(monkeypatch):
+    script = [
+        {"status": 200, "body": usage_reply(54_999_999)},
+        {"status": 200, "body": usage_reply(1)},
+        {"status": 200, "body": usage_reply(32_999_999)},
+        {"status": 200, "body": usage_reply(1)},
+    ]
+    with scripted_upstream(script) as srv:
+        env_for_neon(monkeypatch, srv.server_port)
+
+        async def scenario():
+            session = UsageSession()
+            with serve.ModelRelay(session, profile="MEMO") as relay:
+                request = {"model": MODEL, "messages": []}
+
+                async def call():
+                    return await asyncio.to_thread(
+                        post, relay, "/v1/chat/completions", request, token=relay.token
+                    )
+
+                assert (await call())[0] == 200
+                assert relay.ledger.total == 54_999_999
+                assert (await call())[0] == 200
+                assert relay.ledger.total == 55_000_000
+                assert (await call())[0] == 403
+                assert len(srv.calls) == 2
+                relay.ledger.exploration = False
+                assert (await call())[0] == 200
+                assert relay.ledger.total == 87_999_999
+                assert (await call())[0] == 200
+                assert relay.ledger.total == 88_000_000
+                assert (await call())[0] == 403
+                assert len(srv.calls) == 4
+                return session.calls
+
+        calls = asyncio.run(scenario())
+    assert len(calls) == 4
+
+
+def test_missing_usage_charges_a_conservative_reservation(monkeypatch):
+    reply = b'{"choices":[{"message":{"content":"ok"}}]}'
+    with scripted_upstream([{"status": 200, "body": reply}]) as srv:
+        env_for_neon(monkeypatch, srv.server_port)
+
+        async def scenario():
+            session = UsageSession()
+            with serve.ModelRelay(session, profile="MEMO") as relay:
+                status, _ = await asyncio.to_thread(
+                    post,
+                    relay,
+                    "/v1/chat/completions",
+                    {"model": MODEL, "messages": []},
+                    token=relay.token,
+                )
+                return status, relay.ledger.total, relay.ledger.reserved, session.calls
+
+        status, total, reserved, calls = asyncio.run(scenario())
+    assert status == 200
+    assert reserved == 0
+    assert total >= serve.NEON_MAX_OUTPUT
+    assert calls == []
+
+
+def test_solve_does_not_charge_reported_usage_from_the_result_event(monkeypatch):
+    reply = usage_reply(100, 20)
+    with scripted_upstream([{"status": 200, "body": reply}]) as srv:
+        env_for_neon(monkeypatch, srv.server_port)
+
+        async def fake_run_process(argv, session, *, env, cwd, on_line, **kwargs):
+            config = json.loads((Path(cwd) / "config.yaml").read_text())
+            base = config["providers"][serve.OPENAI_PROVIDER]["base_url"]
+            status, _ = await asyncio.to_thread(
+                post_url,
+                base + "/chat/completions",
+                {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
+                env[serve.OPENAI_KEY_ENV],
+            )
+            assert status == 200
+            await on_line(
+                json.dumps(
+                    {
+                        "type": "result",
+                        "text": "done",
+                        "tokens": {"input": 500, "output": 500},
+                    }
+                ).encode()
+            )
+            return SimpleNamespace(code=0)
+
+        monkeypatch.setattr(serve.taskbridge, "run_process", fake_run_process)
+        session = UsageSession()
+        assert asyncio.run(serve.solve(session)) == "done"
+    assert session.calls == [
+        (MODEL, {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 0})
+    ]

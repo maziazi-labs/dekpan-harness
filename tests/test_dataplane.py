@@ -4,8 +4,8 @@ import base64
 import hashlib
 import importlib.util
 import json
-import os
 import math
+import os
 import shlex
 import struct
 import subprocess
@@ -834,6 +834,8 @@ def test_hermes_config_enables_vision_only_when_requested(monkeypatch):
     assert "vision" not in enabled["agent"]["disabled_toolsets"]
     assert "browser" in enabled["agent"]["disabled_toolsets"]
     assert "vision" in serve.DISABLED_TOOLSETS
+
+
 def test_digest_extracts_verbatim_conflicts_with_stable_ids(tmp_path):
     source = tmp_path / "app"
     source.mkdir()

@@ -779,3 +779,59 @@ def test_snapshot_rejects_unsafe_labels_and_missing_baseline(tmp_path):
         assert "invalid snapshot label" in restored.stderr.decode()
     assert not (tmp_path / "escape").exists()
     assert not (snapshots / "escape").exists()
+
+
+def test_snapshot_restore_replaces_orphan_file_blocking_restored_directory(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "sub").mkdir()
+    (source / "sub" / "c.txt").write_text("original\n")
+    tools = tmp_path / "tools"
+    snapshots = tmp_path / "snapshots"
+    assert run_digest(source, tools).returncode == 0
+    (source / "sub" / "c.txt").write_text("saved\n")
+    assert run_snapshot("save", "pre_gate", source, tools, snapshots).returncode == 0
+
+    (source / "sub" / "c.txt").unlink()
+    (source / "sub").rmdir()
+    (source / "sub").write_text("blocking orphan\n")
+
+    restored = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert restored.returncode == 0, restored.stderr.decode()
+    summary = json.loads(restored.stdout)
+    assert summary["restored"] == ["sub/c.txt"]
+    assert summary["removed"] == ["sub"]
+    assert summary["verified"] is True
+    assert (source / "sub").is_dir()
+    assert (source / "sub" / "c.txt").read_text() == "saved\n"
+    backup = snapshots / "_originals" / "pre_gate" / "sub"
+    assert backup.read_text() == "blocking orphan\n"
+    repeated = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert repeated.returncode == 0, repeated.stderr.decode()
+    assert json.loads(repeated.stdout)["restored"] == []
+
+
+def test_snapshot_restore_rejects_baseline_file_blocking_restored_directory(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "sub").write_text("baseline file\n")
+    tools = tmp_path / "tools"
+    snapshots = tmp_path / "snapshots"
+    assert run_digest(source, tools).returncode == 0
+    (source / "sub").unlink()
+    (source / "sub").mkdir()
+    (source / "sub" / "c.txt").write_text("saved\n")
+    assert run_snapshot("save", "pre_gate", source, tools, snapshots).returncode == 0
+
+    (source / "sub" / "c.txt").unlink()
+    (source / "sub").rmdir()
+    (source / "sub").write_text("blocking baseline file\n")
+    (source / "orphan.txt").write_text("orphan\n")
+    mutated = hash_files(source)
+
+    rejected = run_snapshot("restore", "pre_gate", source, tools, snapshots)
+    assert rejected.returncode == 2
+    assert "non-directory path: sub" in rejected.stderr.decode()
+    assert hash_files(source) == mutated
+    assert (source / "orphan.txt").exists()
+    assert not (snapshots / "_originals" / "pre_gate").exists()

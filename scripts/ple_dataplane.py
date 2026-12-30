@@ -926,6 +926,20 @@ def _copy_verified(source: Path, dest: Path, expected_sha: str) -> None:
         raise ValueError(f"backup verification failed: {dest.name}")
 
 
+def _check_restore_ancestors(root: Path, rel: str, removable: set[str]) -> None:
+    current = root
+    current_rel = ""
+    for part in rel.split("/")[:-1]:
+        current_rel = f"{current_rel}/{part}" if current_rel else part
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"symlink in path: {rel}")
+        if not current.exists() or current.is_dir():
+            continue
+        if current_rel not in removable:
+            raise ValueError(f"cannot replace non-directory path: {current_rel}")
+
+
 def snapshot_save(
     label: str,
     source: str | os.PathLike[str] = APP_ROOT,
@@ -1064,6 +1078,9 @@ def snapshot_restore(
         if target.is_symlink() or not target.is_file():
             raise ValueError(f"cannot remove non-regular file: {rel}")
         remove_plans.append((rel, target))
+    removable = {rel for rel, _target in remove_plans}
+    for rel, _src, _target in restore_plans:
+        _check_restore_ancestors(root, rel, removable)
     # Preserve recoverable copies of affected originals before any mutation.
     backup_rels: list[str] = []
     for rel, _src, target in restore_plans:
@@ -1076,6 +1093,16 @@ def snapshot_restore(
         backup = _safe_path(snapshots, f"_originals/{label}/{rel}")
         _copy_verified(target, backup, current_hashes[rel])
         backup_rels.append(rel)
+    for _rel, target in remove_plans:
+        target.unlink()
+    for _rel, target in remove_plans:
+        parent = target.parent
+        while parent != root and parent.is_dir():
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
     for rel, src, target in restore_plans:
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(
@@ -1091,16 +1118,6 @@ def snapshot_restore(
         except Exception:
             temp_path.unlink(missing_ok=True)
             raise
-    for _rel, target in remove_plans:
-        target.unlink()
-    for _rel, target in remove_plans:
-        parent = target.parent
-        while parent != root and parent.is_dir():
-            try:
-                parent.rmdir()
-            except OSError:
-                break
-            parent = parent.parent
     after_paths = _scan_tree(root, excluded=(tools, snapshots))
     after_hashes = {rel: _sha256_file(path) for rel, path in after_paths.items()}
     for rel, expected in files.items():

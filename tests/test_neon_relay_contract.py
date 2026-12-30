@@ -1105,7 +1105,7 @@ def test_streaming_request_forces_stream_and_include_usage(monkeypatch, model):
                 {
                     "model": model,
                     "messages": [],
-                    "stream": False,
+                    "stream": True,
                     "stream_options": {"continuous_usage_stats": True},
                 },
                 token=relay.token,
@@ -1117,3 +1117,142 @@ def test_streaming_request_forces_stream_and_include_usage(monkeypatch, model):
         "continuous_usage_stats": True,
         "include_usage": True,
     }
+
+
+@pytest.mark.parametrize("stream", [False, None])
+def test_non_streaming_request_keeps_json_contract(monkeypatch, stream):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    reply = b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
+    request = {"model": MODEL, "messages": []}
+    if stream is not None:
+        request["stream"] = stream
+    with scripted_upstream([{"status": 200, "body": reply}]) as srv:
+        env_for_neon(monkeypatch, srv.server_port)
+        with serve.ModelRelay(profile="MEMO") as relay:
+            status, body = post(
+                relay,
+                "/v1/chat/completions",
+                request,
+                token=relay.token,
+            )
+    assert status == 200
+    assert body == reply
+    assert srv.calls[0]["payload"].get("stream") is not True
+    assert "stream_options" not in srv.calls[0]["payload"]
+
+
+def env_for_anthropic(monkeypatch, port):
+    monkeypatch.setenv("MODEL_NAME", "claude-opus-5-5")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
+    monkeypatch.setenv("MODEL_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    monkeypatch.setenv("MODEL_API_KEY", OPENAI_KEY)
+    monkeypatch.delenv("DESIGN_REASONING_EFFORT", raising=False)
+
+
+def anthropic_sse(*events):
+    return b"".join(
+        b"event: "
+        + event["type"].encode()
+        + b"\ndata: "
+        + json.dumps(event).encode()
+        + b"\n\n"
+        for event in events
+    )
+
+
+def anthropic_complete_stream():
+    return anthropic_sse(
+        {
+            "type": "message_start",
+            "message": {
+                "id": "m1",
+                "role": "assistant",
+                "content": [],
+                "usage": {"input_tokens": 3, "output_tokens": 0},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hi"},
+        },
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    )
+
+
+def test_anthropic_stream_is_forwarded_intact(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    complete = anthropic_complete_stream()
+    with scripted_upstream([{"status": 200, "chunks": [complete]}]) as srv:
+        env_for_anthropic(monkeypatch, srv.server_port)
+        with serve.ModelRelay(profile="DESIGN") as relay:
+            status, body = post(
+                relay,
+                "/v1/messages",
+                {
+                    "model": "claude-opus-5-5",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                },
+                headers={
+                    "x-api-key": relay.token,
+                    "anthropic-version": "2023-06-01",
+                },
+            )
+    assert status == 200
+    assert body == complete
+    assert len(srv.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_anthropic_stream_error_is_retried(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(serve, "time", clock)
+    partial = anthropic_sse(
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "PARTIAL"},
+        },
+        {
+            "type": "error",
+            "error": {"type": "overloaded_error", "message": "busy"},
+        },
+    )
+    complete = anthropic_complete_stream()
+    with scripted_upstream(
+        [
+            {"status": 200, "chunks": [partial]},
+            {"status": 200, "chunks": [complete]},
+        ]
+    ) as srv:
+        env_for_anthropic(monkeypatch, srv.server_port)
+        with serve.ModelRelay(profile="DESIGN") as relay:
+            status, body = post(
+                relay,
+                "/v1/messages",
+                {
+                    "model": "claude-opus-5-5",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                },
+                headers={
+                    "x-api-key": relay.token,
+                    "anthropic-version": "2023-06-01",
+                },
+            )
+    assert status == 200
+    assert body == complete
+    assert b"PARTIAL" not in body
+    assert len(srv.calls) == 2
+    assert clock.sleeps == [2]

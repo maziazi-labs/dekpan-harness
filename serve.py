@@ -465,8 +465,7 @@ class ModelRelay:
         if "messages" in out:
             out["messages"] = _clean_messages(out["messages"], NON_ANTHROPIC_STRIP)
         out["model"] = self.model
-        if "stream" in out or "stream_options" in out:
-            out["stream"] = True
+        if out.get("stream") is True:
             options = out.get("stream_options")
             out["stream_options"] = {
                 **(options if isinstance(options, dict) else {}),

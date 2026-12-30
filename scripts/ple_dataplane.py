@@ -12,7 +12,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
@@ -22,6 +24,10 @@ from pathlib import Path
 from typing import Any
 
 TOOLS_DIR = Path("/tmp/_ple_tools")
+SNAPSHOTS_DIR = Path("/tmp/_ple_snapshots")
+APP_ROOT = Path("/app")
+SNAPSHOT_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 PARSE_TIMEOUT_SEC = 10.0
 
 MAX_STDOUT_BYTES = 60 * 1024
@@ -867,6 +873,364 @@ def render_crop(
         "width": width,
         "height": height,
         "bytes": len(data),
+def _validate_label(label: Any) -> str:
+    if not isinstance(label, str) or SNAPSHOT_LABEL_RE.fullmatch(label) is None:
+        raise ValueError(f"invalid snapshot label: {label!r}")
+    return label
+
+
+def _safe_rel(rel: Any) -> str:
+    if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
+        raise ValueError(f"unsafe path: {rel!r}")
+    if rel.startswith("/") or rel.endswith("/"):
+        raise ValueError(f"unsafe path: {rel!r}")
+    if any(part in ("", ".", "..") for part in rel.split("/")):
+        raise ValueError(f"unsafe path: {rel!r}")
+    return rel
+
+
+def _validate_sha(value: Any) -> str:
+    if not isinstance(value, str) or SHA256_RE.fullmatch(value) is None:
+        raise ValueError(f"invalid sha256: {value!r}")
+    return value
+
+
+def _safe_path(base: Path, rel: str) -> Path:
+    rel = _safe_rel(rel)
+    if base.is_symlink():
+        raise ValueError(f"symlink directory: {base.name}")
+    base_resolved = base.resolve()
+    current = base
+    for part in rel.split("/"):
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"symlink in path: {rel}")
+    if not current.resolve().is_relative_to(base_resolved):
+        raise ValueError(f"path escapes directory: {rel}")
+    return current
+
+
+def _load_baseline(path: Path) -> dict[str, str]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing baseline hashes: {path}")
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"corrupt baseline hashes: {_short(exc)}") from exc
+    if not isinstance(data, dict):
+        raise TypeError("corrupt baseline hashes: expected object")
+    return {_safe_rel(rel): _validate_sha(sha) for rel, sha in data.items()}
+
+
+def _load_manifest(snap_dir: Path, label: str) -> dict[str, Any]:
+    if snap_dir.is_symlink():
+        raise ValueError(f"corrupt snapshot: {label} directory is a symlink")
+    path = snap_dir / "manifest.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing snapshot manifest: {label}")
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"corrupt manifest for {label}: {_short(exc)}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError(f"corrupt manifest for {label}: unsupported version")
+    if data.get("label") != label:
+        raise ValueError(f"corrupt manifest for {label}: label mismatch")
+    root = data.get("root")
+    if not isinstance(root, str) or not root or not Path(root).is_absolute():
+        raise ValueError(f"corrupt manifest for {label}: invalid root")
+    files_raw = data.get("files")
+    stored_raw = data.get("stored")
+    deleted_raw = data.get("deleted")
+    if (
+        not isinstance(files_raw, dict)
+        or not isinstance(stored_raw, dict)
+        or not isinstance(deleted_raw, list)
+    ):
+        raise TypeError(f"corrupt manifest for {label}: invalid sections")
+    files = {_safe_rel(rel): _validate_sha(sha) for rel, sha in files_raw.items()}
+    stored = {_safe_rel(rel): _validate_sha(sha) for rel, sha in stored_raw.items()}
+    deleted = [_safe_rel(rel) for rel in deleted_raw]
+    if len(set(deleted)) != len(deleted):
+        raise ValueError(f"corrupt manifest for {label}: duplicate deleted entries")
+    for rel, sha in stored.items():
+        if files.get(rel) != sha:
+            raise ValueError(f"corrupt manifest for {label}: stored hash mismatch")
+    for rel in deleted:
+        if rel in files:
+            raise ValueError(f"corrupt manifest for {label}: deleted file present")
+    return {"root": root, "files": files, "stored": stored, "deleted": deleted}
+
+
+def _scan_tree(root: Path, excluded: tuple[Path, ...] = ()) -> dict[str, Path]:
+    root = root.resolve()
+    excluded_resolved = []
+    for path in excluded:
+        resolved = path.resolve()
+        if resolved != root and resolved.is_relative_to(root):
+            excluded_resolved.append(resolved)
+    files: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        kept: list[str] = []
+        for name in sorted(dirnames):
+            path = base / name
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                if not path.resolve().is_relative_to(root):
+                    raise ValueError(f"symlink escapes root: {rel}")
+                continue
+            if any(path.resolve().is_relative_to(ex) for ex in excluded_resolved):
+                continue
+            kept.append(name)
+        dirnames[:] = kept
+        for name in sorted(filenames):
+            path = base / name
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                if not path.resolve().is_relative_to(root):
+                    raise ValueError(f"symlink escapes root: {rel}")
+                continue
+            if not path.is_file():
+                continue
+            if any(path.resolve().is_relative_to(ex) for ex in excluded_resolved):
+                continue
+            files[_safe_rel(rel)] = path
+    return files
+
+
+def _store_baseline_blob(tools: Path, sha: str, source: Path) -> None:
+    blob = _safe_path(tools / "baseline", sha)
+    if blob.is_file() and _sha256_file(blob) == sha:
+        return
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    temp = blob.with_name(f".{sha}.tmp")
+    if temp.is_symlink() or temp.exists():
+        temp.unlink()
+    shutil.copyfile(source, temp)
+    if _sha256_file(temp) != sha:
+        temp.unlink(missing_ok=True)
+        raise ValueError(f"baseline copy verification failed: {sha}")
+    os.replace(temp, blob)
+
+
+def _copy_verified(source: Path, dest: Path, expected_sha: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, dest)
+    if _sha256_file(dest) != expected_sha:
+        raise ValueError(f"backup verification failed: {dest.name}")
+
+
+def _check_restore_ancestors(root: Path, rel: str, removable: set[str]) -> None:
+    current = root
+    current_rel = ""
+    for part in rel.split("/")[:-1]:
+        current_rel = f"{current_rel}/{part}" if current_rel else part
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"symlink in path: {rel}")
+        if not current.exists() or current.is_dir():
+            continue
+        if current_rel not in removable:
+            raise ValueError(f"cannot replace non-directory path: {current_rel}")
+
+
+def snapshot_save(
+    label: str,
+    source: str | os.PathLike[str] = APP_ROOT,
+    tools_dir: str | os.PathLike[str] = TOOLS_DIR,
+    snapshots_dir: str | os.PathLike[str] = SNAPSHOTS_DIR,
+) -> dict[str, Any]:
+    """Save manifest.json plus changed files only, relative to baseline."""
+    label = _validate_label(label)
+    root = Path(source).resolve()
+    if not root.is_dir():
+        raise ValueError(f"source is not a directory: {root}")
+    tools = Path(tools_dir)
+    snapshots = Path(snapshots_dir)
+    baseline = _load_baseline(tools / "initial_hashes.json")
+    current = _scan_tree(root, excluded=(tools, snapshots))
+    hashes = {rel: _sha256_file(path) for rel, path in current.items()}
+    # Keep unchanged baseline originals recoverable without copying them into snapshots.
+    for rel in sorted(hashes):
+        sha = hashes[rel]
+        if baseline.get(rel) == sha:
+            _store_baseline_blob(tools, sha, current[rel])
+    snapshots.mkdir(parents=True, exist_ok=True)
+    temp = snapshots / f".{label}.tmp"
+    if temp.is_symlink() or temp.exists():
+        if temp.is_symlink():
+            temp.unlink()
+        else:
+            shutil.rmtree(temp)
+    try:
+        files_dir = temp / "files"
+        files_dir.mkdir(parents=True)
+        stored: dict[str, str] = {}
+        for rel in sorted(hashes):
+            sha = hashes[rel]
+            if baseline.get(rel) == sha:
+                continue
+            dest = files_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(current[rel], dest)
+            if _sha256_file(dest) != sha:
+                raise ValueError(f"snapshot copy verification failed: {rel}")
+            stored[rel] = sha
+        manifest = {
+            "version": 1,
+            "label": label,
+            "root": str(root),
+            "files": hashes,
+            "stored": stored,
+            "deleted": sorted(rel for rel in baseline if rel not in hashes),
+        }
+        _write_json(temp / "manifest.json", manifest)
+        final = snapshots / label
+        if final.is_symlink() or final.exists():
+            if final.is_symlink():
+                final.unlink()
+            else:
+                shutil.rmtree(final)
+        os.replace(temp, final)
+    except Exception:
+        if temp.is_symlink():
+            temp.unlink()
+        elif temp.exists():
+            shutil.rmtree(temp, ignore_errors=True)
+        raise
+    return {
+        "label": label,
+        "root": str(root),
+        "files": len(hashes),
+        "stored": sorted(stored),
+        "deleted": manifest["deleted"],
+        "manifest": str(final / "manifest.json"),
+    }
+
+
+def snapshot_restore(
+    label: str,
+    source: str | os.PathLike[str] | None = None,
+    tools_dir: str | os.PathLike[str] = TOOLS_DIR,
+    snapshots_dir: str | os.PathLike[str] = SNAPSHOTS_DIR,
+) -> dict[str, Any]:
+    """Restore a snapshot after validating manifest, paths and hashes."""
+    label = _validate_label(label)
+    tools = Path(tools_dir)
+    snapshots = Path(snapshots_dir)
+    snap_dir = snapshots / label
+    manifest = _load_manifest(snap_dir, label)
+    baseline = _load_baseline(tools / "initial_hashes.json")
+    files = manifest["files"]
+    stored = manifest["stored"]
+    deleted = manifest["deleted"]
+    if set(deleted) != set(baseline) - set(files):
+        raise ValueError("corrupt manifest: deleted list does not match baseline")
+    for rel, sha in files.items():
+        if rel not in stored and baseline.get(rel) != sha:
+            raise ValueError(f"corrupt manifest: {rel} has no saved copy")
+    snap_files = snap_dir / "files"
+    blobs: dict[str, Path] = {}
+    for rel, sha in stored.items():
+        blob = _safe_path(snap_files, rel)
+        if not blob.is_file():
+            raise ValueError(f"corrupt snapshot: missing file {rel}")
+        if _sha256_file(blob) != sha:
+            raise ValueError(f"corrupt snapshot: hash mismatch for {rel}")
+        blobs[rel] = blob
+    manifest_root = Path(manifest["root"])
+    if source is not None:
+        root = Path(source).resolve()
+        if root != manifest_root.resolve():
+            raise ValueError("source does not match snapshot root")
+    else:
+        root = manifest_root.resolve()
+    if root == Path("/") or not root.is_dir():
+        raise ValueError(f"snapshot root is not usable: {root}")
+    current_paths = _scan_tree(root, excluded=(tools, snapshots))
+    current_hashes = {rel: _sha256_file(path) for rel, path in current_paths.items()}
+    restore_plans: list[tuple[str, Path, Path]] = []
+    for rel in sorted(files):
+        expected = files[rel]
+        if current_hashes.get(rel) == expected:
+            continue
+        if rel in stored:
+            src = blobs[rel]
+        else:
+            src = _safe_path(tools / "baseline", expected)
+            if not src.is_file() or _sha256_file(src) != expected:
+                raise ValueError(f"missing baseline copy for {rel}")
+        target = _safe_path(root, rel)
+        if target.exists() and (target.is_symlink() or not target.is_file()):
+            raise ValueError(f"cannot replace non-regular file: {rel}")
+        restore_plans.append((rel, src, target))
+    remove_plans: list[tuple[str, Path]] = []
+    for rel in sorted(current_hashes):
+        if rel in baseline or rel in files:
+            continue
+        target = _safe_path(root, rel)
+        if target.is_symlink() or not target.is_file():
+            raise ValueError(f"cannot remove non-regular file: {rel}")
+        remove_plans.append((rel, target))
+    removable = {rel for rel, _target in remove_plans}
+    for rel, _src, _target in restore_plans:
+        _check_restore_ancestors(root, rel, removable)
+    # Preserve recoverable copies of affected originals before any mutation.
+    backup_rels: list[str] = []
+    for rel, _src, target in restore_plans:
+        if not target.exists():
+            continue
+        backup = _safe_path(snapshots, f"_originals/{label}/{rel}")
+        _copy_verified(target, backup, current_hashes[rel])
+        backup_rels.append(rel)
+    for rel, target in remove_plans:
+        backup = _safe_path(snapshots, f"_originals/{label}/{rel}")
+        _copy_verified(target, backup, current_hashes[rel])
+        backup_rels.append(rel)
+    for _rel, target in remove_plans:
+        target.unlink()
+    for _rel, target in remove_plans:
+        parent = target.parent
+        while parent != root and parent.is_dir():
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    for rel, src, target in restore_plans:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+        )
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
+                shutil.copyfileobj(inp, out)
+            if _sha256_file(temp_path) != files[rel]:
+                raise ValueError(f"restore copy verification failed: {rel}")
+            os.replace(temp_path, target)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+    after_paths = _scan_tree(root, excluded=(tools, snapshots))
+    after_hashes = {rel: _sha256_file(path) for rel, path in after_paths.items()}
+    for rel, expected in files.items():
+        if after_hashes.get(rel) != expected:
+            raise ValueError(f"restore verification failed for {rel}")
+    leftovers = sorted(
+        rel for rel in after_hashes if rel not in baseline and rel not in files
+    )
+    if leftovers:
+        raise ValueError(f"restore left orphan files: {', '.join(leftovers[:3])}")
+    return {
+        "label": label,
+        "root": str(root),
+        "restored": [rel for rel, _src, _target in restore_plans],
+        "removed": [rel for rel, _target in remove_plans],
+        "backed_up": sorted(backup_rels),
+        "backup": str(snapshots / "_originals" / label) if backup_rels else None,
+        "verified": True,
     }
 
 
@@ -890,6 +1254,33 @@ def main(argv: list[str] | None = None) -> int:
         else:
             view = digest(args.source, args.tools_dir)
     except (OSError, ValueError) as exc:
+    snapshot_command = commands.add_parser("snapshot", help="save or restore snapshots")
+    snapshot_commands = snapshot_command.add_subparsers(
+        dest="snapshot_command", required=True
+    )
+    save_command = snapshot_commands.add_parser("save", help="save a delta snapshot")
+    save_command.add_argument("label")
+    save_command.add_argument("--source", default=str(APP_ROOT))
+    save_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
+    save_command.add_argument("--snapshots-dir", default=str(SNAPSHOTS_DIR))
+    restore_command = snapshot_commands.add_parser("restore", help="restore a snapshot")
+    restore_command.add_argument("label")
+    restore_command.add_argument("--source", default=None)
+    restore_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
+    restore_command.add_argument("--snapshots-dir", default=str(SNAPSHOTS_DIR))
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "digest":
+            view = digest(args.source, args.tools_dir)
+        elif args.snapshot_command == "save":
+            view = snapshot_save(
+                args.label, args.source, args.tools_dir, args.snapshots_dir
+            )
+        else:
+            view = snapshot_restore(
+                args.label, args.source, args.tools_dir, args.snapshots_dir
+            )
+    except (OSError, TypeError, ValueError) as exc:
         print(f"ple_dataplane: {exc}", file=sys.stderr)
         return 2
     sys.stdout.buffer.write((_dumps(view) + "\n").encode("utf-8"))

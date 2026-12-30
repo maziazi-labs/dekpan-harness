@@ -1,8 +1,22 @@
 # Dekpan Harness
 
-This is the A0 scaffold for [PLE](https://github.com/google-research/ple). It launches a Hermes process for each task and declares `google-cloud/gemini-4-neon` in `submission.yaml`. The local task relay carries shell, file and MCP operations. Model calls still use the configured endpoint directly.
+This is the A0 scaffold for [PLE](https://github.com/google-research/ple). It launches a Hermes process for each task and declares `google-cloud/gemini-4-neon` in `submission.yaml`. The local task relay carries shell, file and MCP operations. A single loopback model relay carries main, compression and delegation model calls; Hermes receives only a per-session relay token while upstream endpoints and keys stay in the harness process.
 
 The production target is **v2.1-final-locked**. The model relay, streaming policy, token brakes, digest, verification and focused repair are tracked in the [implementation issues](https://github.com/maziazi-labs/dekpan-harness/issues). The first measured dev score belongs in [#3](https://github.com/maziazi-labs/dekpan-harness/issues/3).
+
+## Model relay and provider policy
+
+One loopback model relay serves every model call. The main provider, Hermes's compression summary and delegated subagents all receive the relay URL and the same per-session token. The relay owns the upstream endpoints and keys, and sanitizes each request before forwarding it to `/v1/chat/completions`, or to Anthropic's `/v1/messages` route.
+
+Provider policy is selected from `MODEL_NAME` and the environment:
+
+| Provider | Selection | Behavior |
+| --- | --- | --- |
+| Neon | `gemini-4-neon` or `google-cloud/gemini-4-neon` without `ANTHROPIC_BASE_URL` | 512,000-token context, 32,768 output cap, sends the profile's `reasoning_effort`, strips Anthropic-only controls and drops non-function tools |
+| Anthropic | `ANTHROPIC_BASE_URL` set or `claude` in `MODEL_NAME` | 1,000,000-token context, native `/v1/messages` route, drops `temperature`, `top_p`, `top_k` and `budget_tokens`, marks prompt caching, and points the installed thinking patch at the relay |
+| Custom | any other model | `MODEL_BASE_URL` with optional `MODEL_CONTEXT_LENGTH` and `MODEL_MAX_TOKENS`; sends `reasoning_effort` only when `SEND_REASONING_EFFORT=1` |
+
+`TASK_PROFILE` selects `MEMO` (default), `DESIGN` or `HYBRID`. `MEMO` uses `MEMO_REASONING_EFFORT` (default `medium`); `DESIGN` and `HYBRID` use `DESIGN_REASONING_EFFORT` (default `high`). The selected effort applies to the main, compression and delegation calls routed through the relay.
 
 ## Run the offline checks
 
@@ -22,7 +36,7 @@ uv run python tools/validate_ple_repo.py
 uv run pytest -v
 ```
 
-The validator calls the official kit's submission parser. Tests exercise the provider config, stream events, a substitute Hermes process with the real loopback task relay, and paired evaluation reports. They need local sockets and no API keys. The live model contract, container build and grader require separate checks.
+The validator calls the official kit's submission parser. Tests exercise the provider config and loopback model relay contract (Neon, custom and Anthropic policies, profile efforts, shared main/compression/delegation routing, payload sanitizing and blocked requests) against mock upstream fixtures, stream events, the local Neon proxy, a substitute Hermes process with the real loopback task relay, and paired evaluation reports. They need local sockets and no API keys. The live model contract, container build and grader require separate checks.
 
 ## Work through the milestones
 
@@ -89,4 +103,4 @@ For release, run the full public set without `--no-export` on a clean candidate,
 
 ## Source
 
-Adapted from Google's [hermes-opus sample at 40357c9](https://github.com/google-research/ple/tree/40357c967e22240509792623c54ffd4a61e044d3/sample_submissions/hermes-opus) under the [Apache License 2.0](LICENSE). `taskbridge.py`, `task_env/` and `thinking_patch.py` are unchanged upstream copies excluded from Ruff. The entrypoint was reformatted. The manifest keeps the pinned Hermes v0.22.2 install and skips the Anthropic patch for Neon.
+Adapted from Google's [hermes-opus sample at 40357c9](https://github.com/google-research/ple/tree/40357c967e22240509792623c54ffd4a61e044d3/sample_submissions/hermes-opus) under the [Apache License 2.0](LICENSE). `taskbridge.py`, `task_env/` and `thinking_patch.py` are unchanged upstream copies excluded from Ruff. The entrypoint was reformatted. The manifest keeps the pinned Hermes v0.22.2 install and runs `thinking_patch.py` at install time so Hermes preserves signed Claude thinking blocks through the loopback relay.

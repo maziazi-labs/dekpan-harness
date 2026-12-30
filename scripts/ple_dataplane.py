@@ -12,8 +12,8 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -1362,7 +1362,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "digest":
             view = digest(args.source, args.tools_dir)
-        else:
+        elif args.command == "lookup":
             if args.query is None and not args.examples:
                 parser.error("lookup requires QUERY or --examples")
             view = lookup(
@@ -1371,7 +1371,6 @@ def main(argv: list[str] | None = None) -> int:
                 top_k=args.top_k,
                 examples=args.examples,
             )
-    except (OSError, ValueError) as exc:
         elif args.snapshot_command == "save":
             view = snapshot_save(
                 args.label, args.source, args.tools_dir, args.snapshots_dir

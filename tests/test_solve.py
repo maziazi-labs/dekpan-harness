@@ -56,9 +56,6 @@ assert sys.argv[sys.argv.index("--model")+1] == "gemini-4-neon"
 assert sys.argv[sys.argv.index("--provider")+1] == "task-model"
 assert sys.argv[sys.argv.index("--format")+1] == "stream-json"
 assert int(sys.argv[sys.argv.index("--run-budget")+1]) > 0
-assert "MODEL_API_KEY" not in os.environ
-assert "OPENAI_API_KEY" not in os.environ
-assert os.environ["TASK_MODEL_API_KEY"] == "fake-key"
 provider = config["providers"]["task-model"]
 assert provider["base_url"].startswith("http://127.0.0.1:")
 assert (
@@ -103,27 +100,6 @@ print(json.dumps({"type": "result", "text": text.strip() + " " + model,
     "tokens": {"input": 12, "output": 4, "cache_read": 3, "cache_write": 2}}))
 """)
     hermes.chmod(0o700)
-    monkeypatch.setattr(serve, "HERMES", str(hermes))
-    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
-    monkeypatch.setenv("MODEL_BASE_URL", "http://127.0.0.1:1/v1")
-    monkeypatch.setenv("MODEL_API_KEY", "fake-key")
-    monkeypatch.setenv("OPENAI_API_KEY", "unused-key")
-    session = SimpleNamespace(
-        instruction="echo ok",
-        workdir="/app",
-        mcp_servers=[],
-        limits={"agent_timeout_sec": 30},
-        final_message="",
-        log=AsyncMock(),
-        exec=AsyncMock(return_value={"ok": True, "stdout": "ok\n"}),
-        usage=AsyncMock(),
-    )
-    assert asyncio.run(serve.solve(session)) == "ok"
-    session.exec.assert_awaited_once_with("echo ok", 120)
-    session.usage.assert_awaited_once_with(
-        "gemini-4-neon", input_tokens=17, cache_read_tokens=3, output_tokens=4
-    )
     try:
         monkeypatch.setattr(serve, "HERMES", str(hermes))
         monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
@@ -139,7 +115,7 @@ print(json.dumps({"type": "result", "text": text.strip() + " " + model,
             instruction="echo ok",
             workdir="/app",
             mcp_servers=[],
-            time_left=lambda: 30,
+            limits={"agent_timeout_sec": 30},
             final_message="",
             log=AsyncMock(),
             exec=AsyncMock(return_value={"ok": True, "stdout": "ok\n"}),

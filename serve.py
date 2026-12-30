@@ -36,8 +36,8 @@ import shutil
 import signal
 import sys
 import tempfile
-import time
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self
 from urllib.parse import urlsplit, urlunsplit
@@ -88,6 +88,11 @@ TIMEOUT_ENV = {
     "HERMES_API_CALL_STALE_TIMEOUT": str(STREAM_IDLE_SEC),
     "HERMES_STREAM_READ_TIMEOUT": str(STREAM_IDLE_SEC),
 }
+# Retry waits after an interrupted or transiently failed attempt; at most four
+# total attempts per call, including the first.
+RETRY_DELAYS = (2, 6, 18)
+MAX_ATTEMPTS = len(RETRY_DELAYS) + 1
+RETRYABLE_STATUS = frozenset({408, 429})
 # Claude's context window, which the compressor's summary call is told
 CLAUDE_CONTEXT = 1_000_000
 # Neon's context window and output limit
@@ -472,6 +477,12 @@ class ModelRelay:
         if "messages" in out:
             out["messages"] = _clean_messages(out["messages"], NON_ANTHROPIC_STRIP)
         out["model"] = self.model
+        if out.get("stream") is True:
+            options = out.get("stream_options")
+            out["stream_options"] = {
+                **(options if isinstance(options, dict) else {}),
+                "include_usage": True,
+            }
         tools = _local_tools(out.get("tools"), NON_ANTHROPIC_STRIP)
         if tools:
             out["tools"] = tools
@@ -517,6 +528,92 @@ class ModelRelay:
             out.pop("tool_choice", None)
         _drop_required_tool_choice(out)
         return _mark_anthropic_cache(out)
+
+
+class _Incomplete(Exception):
+    """An upstream attempt failed before a complete response was buffered."""
+
+
+class _Rejected(Exception):
+    """An upstream attempt returned a non-retryable failure."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _sse_finished(event: dict[str, Any]) -> bool:
+    if event.get("type") == "message_stop":
+        return True
+    delta = event.get("delta")
+    if (
+        event.get("type") == "message_delta"
+        and isinstance(delta, dict)
+        and delta.get("stop_reason") is not None
+    ):
+        return True
+    choices = event.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if isinstance(choice, dict) and choice.get("finish_reason") is not None:
+                return True
+    return False
+
+
+def _stream_error(event: dict[str, Any]) -> tuple[int | None, str] | None:
+    error = event.get("error")
+    if error is None and event.get("type") == "error":
+        error = event
+    if error is None:
+        return None
+    if not isinstance(error, dict):
+        return None, str(error)
+    raw = error.get("code", error.get("status"))
+    try:
+        code = int(raw)
+    except (TypeError, ValueError):
+        code = None
+    message = str(error.get("message") or "Model upstream stream error")
+    return code, message
+
+
+def _buffer_sse(response: http.client.HTTPResponse) -> bytes:
+    buffer = bytearray()
+    finished = False
+    done = False
+    while line := response.readline():
+        buffer.extend(line)
+        stripped = line.strip()
+        if done:
+            if not stripped:
+                break
+            continue
+        if not stripped.startswith(b"data:"):
+            continue
+        data = stripped[5:].strip()
+        if data == b"[DONE]":
+            done = True
+            continue
+        try:
+            event = json.loads(data)
+        except ValueError as exc:
+            raise _Incomplete() from exc
+        if not isinstance(event, dict):
+            continue
+        error = _stream_error(event)
+        if error is not None:
+            code, message = error
+            if code == 400 or (
+                code is not None and 400 <= code < 500 and code not in RETRYABLE_STATUS
+            ):
+                raise _Rejected(code, message[:300])
+            raise _Incomplete()
+        if _sse_finished(event):
+            finished = True
+    if not finished:
+        raise _Incomplete()
+    return bytes(buffer)
 
 
 class _ModelServer(ThreadingHTTPServer):
@@ -603,26 +700,23 @@ class _ModelHandler(BaseHTTPRequestHandler):
 
     def _error(self, status: int, message: str) -> None:
         body = json.dumps({"error": {"message": message}}).encode()
+        self._send(status, "application/json", body)
+
+    def _send(self, status: int, content_type: str | None, body: bytes) -> None:
         self.close_connection = True
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        if content_type:
+            self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+            self.wfile.flush()
+        except OSError:
+            pass
 
-    def _forward(self, relay: ModelRelay, wire: str, encoded: bytes) -> None:
-        target = relay.upstream(wire)
-        if target is None:
-            return self._error(502, "Model upstream is not configured")
-        url, key = target
-        parts = urlsplit(url)
-        connection = (
-            http.client.HTTPSConnection
-            if parts.scheme == "https"
-            else http.client.HTTPConnection
-        )
-        upstream = connection(parts.hostname, parts.port, timeout=REQUEST_TIMEOUT_SEC)
+    def _upstream_headers(self, wire: str, key: str) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if wire == "anthropic":
             headers["x-api-key"] = key
@@ -634,26 +728,81 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 headers["anthropic-beta"] = beta[0]
         else:
             headers["Authorization"] = f"Bearer {key}"
-        started = False
+        return headers
+
+    def _attempt(
+        self,
+        url: str,
+        key: str,
+        wire: str,
+        encoded: bytes,
+        timeout: float,
+    ) -> tuple[int, str, bytes]:
+        parts = urlsplit(url)
+        connection = (
+            http.client.HTTPSConnection
+            if parts.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        upstream = connection(parts.hostname, parts.port, timeout=timeout)
         try:
-            upstream.request("POST", parts.path, encoded, headers)
+            upstream.request(
+                "POST", parts.path, encoded, self._upstream_headers(wire, key)
+            )
             with upstream.getresponse() as response:
-                started = True
-                self.close_connection = True
-                self.send_response(response.status)
-                content_type = response.getheader("Content-Type")
-                if content_type:
-                    self.send_header("Content-Type", content_type)
-                self.send_header("Connection", "close")
-                self.end_headers()
-                while chunk := response.read1(65536):
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-        except (http.client.HTTPException, OSError, ValueError):
-            if not started:
-                self._error(502, "Model upstream connection failed")
+                status = response.status
+                content_type = response.getheader("Content-Type") or ""
+                if status != 200:
+                    if status in RETRYABLE_STATUS or status >= 500:
+                        raise _Incomplete()
+                    try:
+                        body = response.read()
+                    except (http.client.HTTPException, OSError, ValueError):
+                        body = b'{"error":{"message":"Model upstream rejected the request"}}'
+                        content_type = "application/json"
+                    return status, content_type, body
+                if "text/event-stream" in content_type.lower():
+                    return status, content_type, _buffer_sse(response)
+                body = response.read()
+                try:
+                    json.loads(body)
+                except ValueError as exc:
+                    raise _Incomplete() from exc
+                return status, content_type, body
+        except (http.client.HTTPException, OSError, ValueError) as exc:
+            raise _Incomplete() from exc
         finally:
             upstream.close()
+
+    def _forward(self, relay: ModelRelay, wire: str, encoded: bytes) -> None:
+        target = relay.upstream(wire)
+        if target is None:
+            return self._error(502, "Model upstream is not configured")
+        url, key = target
+        deadline = time.monotonic() + REQUEST_TIMEOUT_SEC
+        attempts = 0
+        for attempt in range(MAX_ATTEMPTS):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            attempts += 1
+            try:
+                status, content_type, body = self._attempt(
+                    url, key, wire, encoded, remaining
+                )
+            except _Rejected as rejected:
+                return self._error(rejected.status, rejected.message)
+            except _Incomplete:
+                pass
+            else:
+                return self._send(status, content_type, body)
+            if attempt >= len(RETRY_DELAYS):
+                break
+            delay = RETRY_DELAYS[attempt]
+            if time.monotonic() + delay >= deadline:
+                break
+            time.sleep(delay)
+        self._error(502, f"Model upstream failed after {attempts} attempts")
 
 
 def run_budget(left: float) -> int:
@@ -1081,85 +1230,76 @@ async def solve(session: taskbridge.Session) -> str:
     done = taskbridge.Finished(-1, "")
     cancelled = False
     try:
-        
-    with tempfile.TemporaryDirectory(
-        prefix="hermes-", ignore_cleanup_errors=True
-    ) as scratch:
-        home = pathlib.Path(scratch)
-        shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
-        # hermes saves long command output to a local file and points the model at
-        # it, but the model's file tools read the task container. A file at that
-        # directory's path turns this off.
-        (home / "cache").mkdir()
-        (home / "cache" / "terminal-output").touch()
-        query = home / "task.md"
-        query.write_text(session.instruction)
-        with ModelRelay(os.environ.get(PROFILE_ENV, "MEMO")) as model_relay:
-            provider, model, model_env = model_provider(model_relay)
-            async with taskbridge.Relay(session) as relay:
-                # written as JSON, which is valid YAML, so serve.py does not need PyYAML
-                (home / "config.yaml").write_text(
-                    json.dumps(
-                        hermes_config(session, relay, model, model_relay),
-                        indent=2,
+        with tempfile.TemporaryDirectory(
+            prefix="hermes-", ignore_cleanup_errors=True
+        ) as scratch:
+            home = pathlib.Path(scratch)
+            shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
+            # hermes saves long command output to a local file and points the model at
+            # it, but the model's file tools read the task container. A file at that
+            # directory's path turns this off.
+            (home / "cache").mkdir()
+            (home / "cache" / "terminal-output").touch()
+            query = home / "task.md"
+            query.write_text(session.instruction)
+            with ModelRelay(os.environ.get(PROFILE_ENV, "MEMO")) as model_relay:
+                provider, model, model_env = model_provider(model_relay)
+                async with taskbridge.Relay(session) as relay:
+                    # written as JSON, which is valid YAML, so serve.py does not need PyYAML
+                    (home / "config.yaml").write_text(
+                        json.dumps(
+                            hermes_config(session, relay, model, model_relay),
+                            indent=2,
+                        )
                     )
-                )
-                # hermes would pick up OPENAI_* on its own; it gets only the relay
-                # token under the names its config reads
-                env = {
-                    k: v
-                    for k, v in relay.env().items()
-                    if not k.startswith(SENSITIVE_ENV_PREFIXES)
-                }
-                env.update(
-                    model_env,
-                    **TIMEOUT_ENV,
-                    HERMES_HOME=str(home),
-                    TERMINAL_ENV="task",
-                    TERMINAL_CWD=session.workdir,
-                    TASK_WORKDIR=session.workdir,
-                    TASKBRIDGE_DIR=str(HERE),
-                    NO_COLOR="1",
-                    TERM="dumb",
-                )
-                argv = [
-                    HERMES,
-                    "--yolo",
-                    "chat",
-                    "--query-file",
-                    str(query),
-                    "--format",
-                    "stream-json",
-                    "--model",
-                    os.environ["MODEL_NAME"],
-                    "--provider",
-                    provider,
-                    "--ignore-rules",
-                    "--source",
-                    "tool",
-                ]
-                if budget.deadline is not None:
-                    left = budget.deadline - time.monotonic()
-                    argv += ["--run-budget", str(run_budget(left))]
-                done = await _run_hermes(
-                left = session.time_left()
-                if left is not None:
-                    argv += ["--run-budget", str(run_budget(left))]
-                events = Events(session)
-                done = await taskbridge.run_process(
-                    argv,
-                    session,
-                    env=env,
-                    cwd=str(home),
-                    on_line=events.on_line,
-                    deadline=budget.deadline,
-                    log_prefix="hermes: ",
-                )
+                    # hermes would pick up OPENAI_* on its own; it gets only the relay
+                    # token under the names its config reads
+                    env = {
+                        k: v
+                        for k, v in relay.env().items()
+                        if not k.startswith(SENSITIVE_ENV_PREFIXES)
+                    }
+                    env.update(
+                        model_env,
+                        **TIMEOUT_ENV,
+                        HERMES_HOME=str(home),
+                        TERMINAL_ENV="task",
+                        TERMINAL_CWD=session.workdir,
+                        TASK_WORKDIR=session.workdir,
+                        TASKBRIDGE_DIR=str(HERE),
+                        NO_COLOR="1",
+                        TERM="dumb",
+                    )
+                    argv = [
+                        HERMES,
+                        "--yolo",
+                        "chat",
+                        "--query-file",
+                        str(query),
+                        "--format",
+                        "stream-json",
+                        "--model",
+                        os.environ["MODEL_NAME"],
+                        "--provider",
+                        provider,
+                        "--ignore-rules",
+                        "--source",
+                        "tool",
+                    ]
+                    if budget.deadline is not None:
+                        left = budget.deadline - time.monotonic()
+                        argv += ["--run-budget", str(run_budget(left))]
+                    done = await _run_hermes(
+                        argv,
+                        session,
+                        env=env,
+                        cwd=str(home),
+                        on_line=events.on_line,
+                        deadline=budget.deadline,
+                        log_prefix="hermes: ",
+                    )
     except (taskbridge.Cancelled, asyncio.CancelledError):
         cancelled = True
-                    stop_before_sec=STOP_BEFORE_SEC,
-                    log_prefix="hermes: ",
-                )
     tokens = events.result.get("tokens")
     if isinstance(tokens, dict) and tokens:
         n = {k: v for k, v in tokens.items() if isinstance(v, int)}

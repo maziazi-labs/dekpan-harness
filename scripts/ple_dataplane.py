@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -36,8 +37,15 @@ MAX_RULES_BYTES = 20 * 1024
 MAX_TABLES_BYTES = 20 * 1024
 MAX_CAD_BYTES = 10 * 1024
 MAX_CONFLICTS_BYTES = 20 * 1024
+MAX_LOOKUP_BYTES = 12 * 1024
 MAX_TABLE_ROWS = 50
 MAX_TABLE_COLS = 20
+MAX_CONFLICT_ENTRIES = 150
+MAX_INDEX_ENTRIES = 5000
+MAX_INDEX_BYTES = 4 * 1024 * 1024
+MAX_TOP_K = 50
+MAX_QUERY_CHARS = 200
+MAX_QUERY_TOKENS = 16
 
 MAX_CELL_CHARS = 200
 MAX_RULE_CHARS = 300
@@ -93,12 +101,30 @@ KIND_BY_SUFFIX = {
 }
 
 
+CONFLICT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("superseded", re.compile(r"\bsupersed(?:e|ed|es|ing)\b", re.IGNORECASE)),
+    ("rev", re.compile(r"\brev\b", re.IGNORECASE)),
+    ("revision", re.compile(r"\brevisions?\b", re.IGNORECASE)),
+    ("rfi", re.compile(r"\brfi\b", re.IGNORECASE)),
+    ("addendum", re.compile(r"\baddend(?:um|a)\b", re.IGNORECASE)),
+    ("accepted", re.compile(r"\baccepted\b", re.IGNORECASE)),
+    ("record set", re.compile(r"\brecord\s+set\b", re.IGNORECASE)),
+    ("differ", re.compile(r"\bdiffer(?:s|ed|ing)?\b", re.IGNORECASE)),
+    ("void", re.compile(r"\bvoid(?:s|ed|ing)?\b", re.IGNORECASE)),
+    ("as-built", re.compile(r"\bas[- ]built\b", re.IGNORECASE)),
+    ("replaced by", re.compile(r"\breplaced\s+by\b", re.IGNORECASE)),
+    ("override", re.compile(r"\boverrid(?:e|es|den|ing)\b", re.IGNORECASE)),
+)
+
+
 @dataclass
 class Parsed:
     status: str = "ok"
     rules: list[dict[str, str]] = field(default_factory=list)
     tables: list[dict[str, Any]] = field(default_factory=list)
     cad: list[dict[str, Any]] = field(default_factory=list)
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+    conflicts_truncated: bool = False
     flags: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -106,13 +132,17 @@ class Parsed:
 class _BoundedList:
     """A list whose compact JSON serialization never exceeds a byte limit."""
 
-    def __init__(self, limit: int):
+    def __init__(self, limit: int, max_items: int | None = None):
         self.limit = limit
+        self.max_items = max_items
         self.items: list[Any] = []
         self.size = 2
         self.dropped = 0
 
     def add(self, item: Any) -> bool:
+        if self.max_items is not None and len(self.items) >= self.max_items:
+            self.dropped += 1
+            return False
         size = len(_dumps(item).encode("utf-8")) + (1 if self.items else 0)
         if self.size + size > self.limit:
             self.dropped += 1
@@ -153,6 +183,33 @@ def _add_rule(parsed: Parsed, rel: str, text: str) -> None:
 def _add_flag(parsed: Parsed, flag: str) -> None:
     if flag not in parsed.flags:
         parsed.flags.append(flag)
+
+
+def _conflict_kind(text: str) -> str | None:
+    for kind, pattern in CONFLICT_PATTERNS:
+        if pattern.search(text):
+            return kind
+    return None
+
+
+def _scan_conflict(parsed: Parsed, rel: str, line: int, text: str) -> None:
+    kind = _conflict_kind(text)
+    if kind is None:
+        return
+    if len(parsed.conflicts) >= MAX_INDEX_ENTRIES:
+        parsed.conflicts_truncated = True
+        return
+    token = hashlib.sha256(f"{rel}\n{line}\n{text}".encode()).hexdigest()[:12]
+    parsed.conflicts.append(
+        {
+            "id": f"conflict-{token}",
+            "source": rel,
+            "line": line,
+            "anchor": f"{rel}:{line}",
+            "kind": kind,
+            "text": text,
+        }
+    )
 
 
 def _read_capped(path: Path, limit: int) -> tuple[bytes, bool]:
@@ -207,8 +264,10 @@ def _parse_docx(path: Path, rel: str) -> Parsed:
         raise ValueError("missing word/document.xml")
     root = ET.fromstring(data)
     body = next((child for child in root if _local(child.tag) == "body"), root)
+    line_no = 0
 
     def walk(node: ET.Element) -> None:
+        nonlocal line_no
         for child in node:
             tag = _local(child.tag)
             if tag == "tbl":
@@ -217,7 +276,10 @@ def _parse_docx(path: Path, rel: str) -> Parsed:
                     name = f"table_{len(parsed.tables) + 1}"
                     parsed.tables.append({"source": rel, "name": name, "rows": rows})
             elif tag == "p":
-                _add_rule(parsed, rel, _text_of(child))
+                line_no += 1
+                text = _text_of(child)
+                _add_rule(parsed, rel, text)
+                _scan_conflict(parsed, rel, line_no, text)
             else:
                 walk(child)
 
@@ -433,12 +495,15 @@ def _parse_pdf(path: Path, rel: str) -> Parsed:
             f"{rel}: optional PDF parser unavailable; used byte scan"
         )
         return parsed
+    line_no = 0
     for text in pages:
         if not text.strip():
             _add_flag(parsed, NEEDS_VISUAL_INSPECTION)
             continue
         for line in text.splitlines():
+            line_no += 1
             _add_rule(parsed, rel, line)
+            _scan_conflict(parsed, rel, line_no, line)
     return parsed
 
 
@@ -593,8 +658,11 @@ def _parse_text(path: Path, rel: str) -> Parsed:
     data, truncated = _read_capped(path, MAX_TEXT_BYTES)
     if truncated:
         parsed.warnings.append(f"{rel}: text truncated at {MAX_TEXT_BYTES} bytes")
-    for line in data.decode("utf-8", errors="replace").splitlines():
+    for line_no, line in enumerate(
+        data.decode("utf-8", errors="replace").splitlines(), 1
+    ):
         _add_rule(parsed, rel, line)
+        _scan_conflict(parsed, rel, line_no, line)
     return parsed
 
 
@@ -682,6 +750,115 @@ def _fit_stdout(full: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
+def _build_index(path: Path, conflicts: list[dict[str, Any]]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        connection = sqlite3.connect(tmp)
+        try:
+            connection.execute(
+                "CREATE VIRTUAL TABLE conflicts USING fts5("
+                "id UNINDEXED, source UNINDEXED, line UNINDEXED, "
+                "anchor UNINDEXED, kind UNINDEXED, text)"
+            )
+            connection.executemany(
+                "INSERT INTO conflicts (id, source, line, anchor, kind, text) "
+                "VALUES (:id, :source, :line, :anchor, :kind, :text)",
+                conflicts,
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        os.replace(tmp, path)
+    except (OSError, sqlite3.Error):
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _fit_lookup(view: dict[str, Any]) -> None:
+    while len((_dumps(view) + "\n").encode("utf-8")) > MAX_LOOKUP_BYTES:
+        matches = view.get("matches")
+        if matches:
+            matches.pop()
+            view["count"] = len(matches)
+            continue
+        examples = view.get("examples")
+        if examples:
+            examples.pop()
+            continue
+        break
+
+
+def lookup(
+    query: str | None,
+    tools_dir: str | os.PathLike[str] = TOOLS_DIR,
+    top_k: int = 10,
+    examples: bool = False,
+) -> dict[str, Any]:
+    top_k = max(1, min(top_k, MAX_TOP_K))
+    view: dict[str, Any] = {
+        "query": _clip_text("" if query is None else query, MAX_QUERY_CHARS),
+        "top_k": top_k,
+        "count": 0,
+        "matches": [],
+    }
+    tokens = re.findall(r"\w+", query or "", re.UNICODE)[:MAX_QUERY_TOKENS]
+    if query is not None and not tokens:
+        view["error"] = "query has no searchable terms"
+        return view
+    if not tokens and not examples:
+        view["error"] = "query is empty"
+        return view
+    path = Path(tools_dir) / "index.db"
+    if not path.is_file():
+        view["error"] = f"index not found: {path}"
+        return view
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        view["error"] = f"index unavailable: {_short(exc)}"
+        return view
+    try:
+        if tokens:
+            match_query = " ".join(f'"{token}"' for token in tokens)
+            rows = connection.execute(
+                "SELECT id, source, line, anchor, kind, text, "
+                "bm25(conflicts) AS score FROM conflicts "
+                "WHERE conflicts MATCH ? "
+                "ORDER BY score, source, line LIMIT ?",
+                (match_query, top_k),
+            ).fetchall()
+            view["matches"] = [
+                {
+                    "id": row[0],
+                    "source": row[1],
+                    "line": row[2],
+                    "anchor": row[3],
+                    "kind": row[4],
+                    "text": row[5],
+                    "score": round(float(row[6]), 4),
+                }
+                for row in rows
+            ]
+            view["count"] = len(view["matches"])
+        if examples:
+            rows = connection.execute(
+                "SELECT id, anchor, text FROM conflicts ORDER BY source, line LIMIT ?",
+                (top_k,),
+            ).fetchall()
+            view["examples"] = [
+                {"id": row[0], "anchor": row[1], "text": row[2]} for row in rows
+            ]
+    except sqlite3.Error as exc:
+        view["matches"] = []
+        view["count"] = 0
+        view["error"] = f"query failed: {_short(exc)}"
+    finally:
+        connection.close()
+    _fit_lookup(view)
+    return view
+
+
 def digest(
     source: str | os.PathLike[str],
     tools_dir: str | os.PathLike[str] = TOOLS_DIR,
@@ -696,7 +873,8 @@ def digest(
     rules = _BoundedList(MAX_RULES_BYTES)
     tables = _BoundedList(MAX_TABLES_BYTES)
     cad = _BoundedList(MAX_CAD_BYTES)
-    conflicts = _BoundedList(MAX_CONFLICTS_BYTES)
+    conflicts = _BoundedList(MAX_CONFLICTS_BYTES, MAX_CONFLICT_ENTRIES)
+    indexed = _BoundedList(MAX_INDEX_BYTES, MAX_INDEX_ENTRIES)
     warnings: list[str] = []
     hashes: dict[str, str] = {}
 
@@ -745,12 +923,17 @@ def digest(
         parsed = _parse_with_timeout(path, rel, kind, timeout)
         for message in parsed.warnings:
             _warn(warnings, message)
+        if parsed.conflicts_truncated:
+            _warn(warnings, f"{rel}: index truncated at {MAX_INDEX_ENTRIES} entries")
         entry["status"] = parsed.status
         if parsed.flags:
             entry["flags"] = parsed.flags
         inventory.add(entry)
         for rule in parsed.rules:
             rules.add(rule)
+        for conflict in parsed.conflicts:
+            conflicts.add(conflict)
+            indexed.add(conflict)
         for table in parsed.tables:
             tables.add(table)
         for item in parsed.cad:
@@ -762,11 +945,23 @@ def digest(
         ("tables", tables),
         ("cad", cad),
         ("conflicts", conflicts),
+        ("index", indexed),
     )
     for name, section in sections:
         if section.dropped:
-            _warn(warnings, f"{name} truncated at {section.limit} bytes")
+            if (
+                section.max_items is not None
+                and len(section.items) >= section.max_items
+            ):
+                _warn(warnings, f"{name} truncated at {section.max_items} entries")
+            else:
+                _warn(warnings, f"{name} truncated at {section.limit} bytes")
 
+    tools.mkdir(parents=True, exist_ok=True)
+    try:
+        _build_index(tools / "index.db", indexed.items)
+    except (OSError, sqlite3.Error) as exc:
+        _warn(warnings, f"index.db: {_short(exc)}")
     full = {
         "root": str(root),
         "inventory": inventory.items,
@@ -776,7 +971,6 @@ def digest(
         "conflicts": conflicts.items,
         "warnings": warnings,
     }
-    tools.mkdir(parents=True, exist_ok=True)
     _write_json(tools / "initial_hashes.json", hashes)
     _write_json(tools / "digest_full.json", full)
     return _fit_stdout(full)
@@ -1250,6 +1444,11 @@ def main(argv: list[str] | None = None) -> int:
     render_command.add_argument("--page", type=int, required=True)
     render_command.add_argument("--out", required=True)
     render_command.add_argument("--renderer", default=None)
+    lookup_command = commands.add_parser("lookup", help="search indexed evidence")
+    lookup_command.add_argument("query", nargs="?", default=None)
+    lookup_command.add_argument("--top-k", type=int, default=10)
+    lookup_command.add_argument("--examples", action="store_true")
+    lookup_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
     snapshot_command = commands.add_parser("snapshot", help="save or restore snapshots")
     snapshot_commands = snapshot_command.add_subparsers(
         dest="snapshot_command", required=True
@@ -1270,6 +1469,15 @@ def main(argv: list[str] | None = None) -> int:
             view = render_crop(args.pdf, args.page, args.out, args.renderer)
         elif args.command == "digest":
             view = digest(args.source, args.tools_dir)
+        elif args.command == "lookup":
+            if args.query is None and not args.examples:
+                parser.error("lookup requires QUERY or --examples")
+            view = lookup(
+                args.query,
+                args.tools_dir,
+                top_k=args.top_k,
+                examples=args.examples,
+            )
         elif args.snapshot_command == "save":
             view = snapshot_save(
                 args.label, args.source, args.tools_dir, args.snapshots_dir

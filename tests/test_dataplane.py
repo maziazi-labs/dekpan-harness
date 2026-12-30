@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import math
 import shlex
 import struct
 import subprocess
@@ -182,6 +183,21 @@ def run_digest(source, tools):
             str(SCRIPT),
             "digest",
             str(source),
+            "--tools-dir",
+            str(tools),
+        ],
+        capture_output=True,
+        check=False,
+    )
+
+
+def run_lookup(tools, *args):
+    return subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "lookup",
+            *args,
             "--tools-dir",
             str(tools),
         ],
@@ -818,6 +834,269 @@ def test_hermes_config_enables_vision_only_when_requested(monkeypatch):
     assert "vision" not in enabled["agent"]["disabled_toolsets"]
     assert "browser" in enabled["agent"]["disabled_toolsets"]
     assert "vision" in serve.DISABLED_TOOLSETS
+def test_digest_extracts_verbatim_conflicts_with_stable_ids(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    lines = [
+        "Drawing set: grid A",
+        "Superseded drawing S-2.",
+        "Rev A applies.",
+        "Revision 3 applies.",
+        "RFI 14: door width 900 mm.",
+        "Addendum 1 applies.",
+        "Accepted submittal for concrete.",
+        "Record set is controlling.",
+        "Differ from the issued set.",
+        "Void the earlier sheet.",
+        "As-built conditions.",
+        "Replaced by sheet S-3.",
+        "Override the note.",
+        "RFI 14 accepted: door width 900 mm.",
+    ]
+    (source / "notes.txt").write_text("\n".join(lines) + "\n")
+    write_docx(source / "spec.docx", ["Superseded detail for door 4"])
+    tools = tmp_path / "tools"
+
+    first = run_digest(source, tools)
+    assert first.returncode == 0, first.stderr.decode()
+    first_view = json.loads(first.stdout)
+    second = run_digest(source, tools)
+    assert second.returncode == 0, second.stderr.decode()
+    second_view = json.loads(second.stdout)
+
+    conflicts = first_view["conflicts"]
+    assert conflicts == second_view["conflicts"]
+    assert len({entry["id"] for entry in conflicts}) == len(conflicts)
+    assert len(conflicts) <= 150
+    assert encoded_len(conflicts) <= dataplane.MAX_CONFLICTS_BYTES
+    kinds = {entry["kind"] for entry in conflicts}
+    assert kinds == {
+        "superseded",
+        "rev",
+        "revision",
+        "rfi",
+        "addendum",
+        "accepted",
+        "record set",
+        "differ",
+        "void",
+        "as-built",
+        "replaced by",
+        "override",
+    }
+    rfi_line = lines.index("RFI 14 accepted: door width 900 mm.") + 1
+    rfi = next(
+        entry
+        for entry in conflicts
+        if entry["source"] == "notes.txt" and entry["line"] == rfi_line
+    )
+    assert rfi["anchor"] == f"notes.txt:{rfi_line}"
+    assert rfi["text"] == lines[rfi_line - 1]
+    assert rfi["kind"] == "rfi"
+    docx = next(entry for entry in conflicts if entry["source"] == "spec.docx")
+    assert docx["anchor"] == "spec.docx:1"
+    assert docx["text"] == "Superseded detail for door 4"
+    assert (tools / "index.db").is_file()
+
+
+def test_lookup_returns_anchored_verbatim_evidence(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    lines = [
+        "General notes",
+        "RFI 14 accepted: door width 900 mm.",
+        "Accepted submittal: keep 800 mm.",
+        "Superseded by Rev 2.",
+    ]
+    (source / "notes.txt").write_text("\n".join(lines) + "\n")
+    tools = tmp_path / "tools"
+    digest_result = run_digest(source, tools)
+    assert digest_result.returncode == 0, digest_result.stderr.decode()
+    digest_view = json.loads(digest_result.stdout)
+    expected = next(
+        entry for entry in digest_view["conflicts"] if entry["anchor"] == "notes.txt:2"
+    )
+
+    result = run_lookup(tools, "RFI", "--top-k", "1")
+
+    assert result.returncode == 0, result.stderr.decode()
+    assert len(result.stdout) <= dataplane.MAX_LOOKUP_BYTES
+    assert b"Traceback" not in result.stderr
+    view = json.loads(result.stdout)
+    assert view["query"] == "RFI"
+    assert view["top_k"] == 1
+    assert view["count"] == 1
+    assert len(view["matches"]) == 1
+    match = view["matches"][0]
+    assert match["id"] == expected["id"]
+    assert match["anchor"] == "notes.txt:2"
+    assert match["source"] == "notes.txt"
+    assert match["line"] == 2
+    assert match["text"] == lines[1]
+    assert isinstance(match["score"], float)
+
+    default = json.loads(run_lookup(tools, "accepted").stdout)
+    assert default["top_k"] == 10
+    assert len(default["matches"]) == 2
+    assert {item["anchor"] for item in default["matches"]} == {
+        "notes.txt:2",
+        "notes.txt:3",
+    }
+
+
+def test_lookup_handles_missing_and_empty_index(tmp_path):
+    tools = tmp_path / "tools"
+    missing = run_lookup(tools, "RFI")
+    assert missing.returncode == 0
+    assert b"Traceback" not in missing.stderr
+    missing_view = json.loads(missing.stdout)
+    assert missing_view["matches"] == []
+    assert missing_view["count"] == 0
+    assert missing_view["error"]
+
+    source = tmp_path / "empty"
+    source.mkdir()
+    assert run_digest(source, tools).returncode == 0
+    empty = run_lookup(tools, "RFI")
+    assert empty.returncode == 0
+    assert b"Traceback" not in empty.stderr
+    empty_view = json.loads(empty.stdout)
+    assert empty_view["matches"] == []
+    assert empty_view["count"] == 0
+    assert "error" not in empty_view
+
+
+def test_lookup_handles_malformed_queries(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    (source / "notes.txt").write_text("RFI 14 accepted: door width 900 mm.\n")
+    tools = tmp_path / "tools"
+    assert run_digest(source, tools).returncode == 0
+
+    for query in ('"', "***", "", "NEAR(", "AND OR", "RFI: door*"):
+        result = run_lookup(tools, query)
+        assert result.returncode == 0, (query, result.stderr.decode())
+        assert b"Traceback" not in result.stderr
+        assert len(result.stdout) <= dataplane.MAX_LOOKUP_BYTES
+        view = json.loads(result.stdout)
+        if query in ('"', "***", ""):
+            assert view["error"]
+            assert view["matches"] == []
+        if query == "RFI: door*":
+            assert view["matches"][0]["anchor"] == "notes.txt:1"
+
+
+def test_lookup_examples_and_top_k_bound(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    lines = [f"RFI {index} accepted for door {index}." for index in range(14)]
+    (source / "rfis.txt").write_text("\n".join(lines) + "\n")
+    tools = tmp_path / "tools"
+    assert run_digest(source, tools).returncode == 0
+
+    result = run_lookup(tools, "--examples", "--top-k", "3")
+
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["count"] == 0
+    assert view["matches"] == []
+    assert [item["anchor"] for item in view["examples"]] == [
+        "rfis.txt:1",
+        "rfis.txt:2",
+        "rfis.txt:3",
+    ]
+    assert view["examples"][0]["text"] == lines[0]
+
+    ranked = json.loads(run_lookup(tools, "RFI", "--top-k", "1000").stdout)
+    assert ranked["top_k"] == dataplane.MAX_TOP_K
+    assert len(ranked["matches"]) == 14
+
+
+def test_conflicts_bounded_to_150_entries_and_20kb(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    lines = [f"RFI {index:03d} accepted" for index in range(300)]
+    (source / "many.txt").write_text("\n".join(lines) + "\n")
+    tools = tmp_path / "tools"
+
+    result = run_digest(source, tools)
+
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert len(view["conflicts"]) == 150
+    assert encoded_len(view["conflicts"]) <= dataplane.MAX_CONFLICTS_BYTES
+    assert any("conflicts truncated" in line for line in view["warnings"])
+    truncated = json.loads(run_lookup(tools, "RFI 250", "--top-k", "1").stdout)
+    assert truncated["count"] == 1
+    assert truncated["matches"][0]["anchor"] == "many.txt:251"
+    assert truncated["matches"][0]["text"] == "RFI 250 accepted"
+
+
+def test_index_truncation_warns_at_limit(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    lines = [
+        f"RFI {index} accepted" for index in range(dataplane.MAX_INDEX_ENTRIES + 1)
+    ]
+    (source / "huge.txt").write_text("\n".join(lines) + "\n")
+    tools = tmp_path / "tools"
+
+    result = run_digest(source, tools)
+
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert len(view["conflicts"]) == 150
+    assert any("index truncated at" in line for line in view["warnings"])
+
+
+def test_lookup_output_stays_within_12kb(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    lines = [f"RFI {index} " + "detail " * 40 for index in range(80)]
+    (source / "long.txt").write_text("\n".join(lines) + "\n")
+    tools = tmp_path / "tools"
+    assert run_digest(source, tools).returncode == 0
+
+    result = run_lookup(tools, "RFI", "--top-k", "50")
+
+    assert result.returncode == 0, result.stderr.decode()
+    assert len(result.stdout) <= dataplane.MAX_LOOKUP_BYTES
+    view = json.loads(result.stdout)
+    assert 0 < len(view["matches"]) < 50
+    assert view["count"] == len(view["matches"])
+    assert encoded_len(view) + 1 <= dataplane.MAX_LOOKUP_BYTES
+
+
+def test_lookup_warm_p95_under_50ms_on_documented_corpus(tmp_path):
+    """Corpus: 60 text files, 720 lines, 60 conflict entries in index.db.
+
+    Warm-up: 5 lookups. Measured: 50 in-process lookups cycling five terms.
+    """
+    source = tmp_path / "app"
+    source.mkdir()
+    for file_index in range(60):
+        lines = [f"General note {file_index}-{line}" for line in range(11)]
+        lines.insert(
+            file_index % 12,
+            f"RFI {file_index} accepted for revision {file_index}",
+        )
+        (source / f"doc-{file_index:02d}.txt").write_text("\n".join(lines) + "\n")
+    tools = tmp_path / "tools"
+    dataplane.digest(source, tools)
+    terms = ["RFI", "accepted", "revision", "General", "missing-term"]
+    for index in range(5):
+        dataplane.lookup(terms[index % len(terms)], tools)
+    timings = []
+    for index in range(50):
+        started = time.perf_counter()
+        dataplane.lookup(terms[index % len(terms)], tools)
+        timings.append(time.perf_counter() - started)
+    p95 = sorted(timings)[max(0, math.ceil(0.95 * len(timings)) - 1)]
+    print(
+        f"corpus=60 files/720 lines/60 conflicts warmup=5 queries=50 "
+        f"p95_ms={p95 * 1000:.2f}"
+    )
+    assert p95 < 0.050
 
 
 def run_snapshot(action, label, source, tools, snapshots):

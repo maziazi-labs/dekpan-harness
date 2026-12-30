@@ -22,11 +22,17 @@ reached through the local relay.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import dataclasses
 import json
 import os
 import pathlib
 import shutil
+import signal
+import sys
 import tempfile
+import time
 from typing import Any
 
 import taskbridge
@@ -38,7 +44,14 @@ MAX_TURNS = 500
 # hermes is told to wrap up this long before the limit: at max effort one model
 # call can take minutes
 BUDGET_MARGIN_SEC = 600
-STOP_BEFORE_SEC = 60
+# task-container requests allowed in flight at once: leaves two of the
+# evaluator's eight slots free for a direct cancel and done exchange
+TASK_IO_LIMIT = 6
+TASK_IO_KINDS = frozenset({"exec", "read_file", "write_file", "http"})
+# seconds Hermes's process group gets to exit after SIGTERM before SIGKILL
+KILL_GRACE_SEC = 5
+# seconds allowed to drain Hermes's output pipes after stopping the group
+PUMP_GRACE_SEC = 5
 # Claude models come with an Anthropic endpoint (ANTHROPIC_BASE_URL) and use
 # hermes's Anthropic provider. Any other model uses an OpenAI-compatible
 # provider on MODEL_BASE_URL, defined in config.yaml under this name.
@@ -118,17 +131,88 @@ def run_budget(left: float) -> int:
 
     Hermes emits a wrap-up notice at 80% of `--run-budget`. Dividing the desired
     wrap-up time by 0.8 triggers that notice `BUDGET_MARGIN_SEC` (or 40% of
-    remaining time on short tasks) before the deadline, ahead of `run_process`
-    stopping Hermes at `STOP_BEFORE_SEC`.
+    remaining time on short tasks) before the Hermes deadline.
 
     Args:
-      left: Remaining task time in seconds.
+      left: Remaining Hermes time in seconds.
 
     Returns:
       The time budget in seconds (at least 1).
     """
     wrap_up = taskbridge.time_share(left, BUDGET_MARGIN_SEC, fraction=0.4)
     return max(1, int(wrap_up / 0.8))
+
+
+@dataclasses.dataclass(frozen=True)
+class Budget:
+    """Time split for one Hermes run.
+
+    Attributes:
+      total: Total task seconds, or `None` for an untimed session.
+      stop: Seconds reserved to stop Hermes and coordinate `done`.
+      digest: Seconds reserved for the digest phase.
+      gate: Seconds reserved for gate repair when enabled.
+      deadline: Monotonic deadline for Hermes, or `None` when untimed.
+    """
+
+    total: float | None
+    stop: int
+    digest: int
+    gate: int
+    deadline: float | None
+
+
+def gate_repair_enabled() -> bool:
+    """Returns whether gate repair reserves part of the task budget."""
+    return os.environ.get("ENABLE_GATE_REPAIR") == "1"
+
+
+def plan_budget(total: float | None, start: float | None = None) -> Budget:
+    """Splits total task seconds T into stop, digest, gate and deadline.
+
+    Args:
+      total: Total task seconds (`session.limits.agent_timeout_sec`), or
+        `None` when the task is untimed.
+      start: Monotonic start time; defaults to `time.monotonic()`.
+
+    Returns:
+      A `Budget` with `stop = min(90, max(15, int(.05*T)))`,
+      `digest = min(180, int(.05*T))`,
+      `gate = min(480, int(.15*T)) if ENABLE_GATE_REPAIR=1 else 0`, and
+      `deadline = start + T - stop - gate`.
+    """
+    if total is None:
+        return Budget(None, 0, 0, 0, None)
+    total = max(0.0, float(total))
+    stop = min(90, max(15, int(0.05 * total)))
+    digest = min(180, int(0.05 * total))
+    gate = min(480, int(0.15 * total)) if gate_repair_enabled() else 0
+    started = time.monotonic() if start is None else start
+    return Budget(total, stop, digest, gate, started + total - stop - gate)
+
+
+def throttle_task_io(session: Any, limit: int = TASK_IO_LIMIT) -> None:
+    """Caps in-flight exec, read_file, write_file and http requests.
+
+    Other request kinds and the one-way `usage`, `log` and `done` messages
+    bypass the semaphore so control messages never queue behind task I/O.
+
+    Args:
+      session: Session whose `request` method is wrapped, when present.
+      limit: Maximum concurrent throttled requests.
+    """
+    request = getattr(session, "request", None)
+    if not callable(request):
+        return
+    semaphore = asyncio.Semaphore(limit)
+
+    async def guarded(kind: str, **fields: Any) -> dict[str, Any]:
+        if kind not in TASK_IO_KINDS:
+            return await request(kind, **fields)
+        async with semaphore:
+            return await request(kind, **fields)
+
+    session.request = guarded
 
 
 def model_provider() -> tuple[str, dict[str, Any], dict[str, str]]:
@@ -270,6 +354,161 @@ class Events:
         return text.strip() if isinstance(text, str) else ""
 
 
+async def _shielded(coro: Any) -> Any:
+    """Awaits `coro` even if the calling task is cancelled meanwhile."""
+    task = asyncio.ensure_future(coro)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def _cleanup_process(
+    proc: Any,
+    pumps: list[asyncio.Task[Any]],
+    wait_task: asyncio.Task[Any],
+    cancel_task: asyncio.Task[Any] | None,
+) -> None:
+    """Stops Hermes's process group and drains its pipes."""
+    try:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(proc.wait(), KILL_GRACE_SEC)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await proc.wait()
+    finally:
+        if cancel_task is not None and not cancel_task.done():
+            cancel_task.cancel()
+        tasks = [wait_task, *pumps]
+        if cancel_task is not None:
+            tasks.append(cancel_task)
+        for task in tasks:
+            if task.done():
+                continue
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(task, PUMP_GRACE_SEC)
+
+
+async def _run_hermes(
+    argv: list[str],
+    session: taskbridge.Session,
+    *,
+    env: dict[str, str],
+    cwd: str,
+    on_line: Any,
+    deadline: float | None,
+    log_prefix: str = "hermes: ",
+) -> taskbridge.Finished:
+    """Runs Hermes in its own process group until exit, deadline or cancel.
+
+    The group receives SIGTERM, then SIGKILL after `KILL_GRACE_SEC`, on timeout,
+    `session.cancelled`, `taskbridge.Cancelled`, or task cancellation.
+
+    Args:
+      argv: Command and arguments for the Hermes process.
+      session: Active task session.
+      env: Subprocess environment.
+      cwd: Subprocess working directory.
+      on_line: Async callback for each stdout line.
+      deadline: Monotonic Hermes deadline, or `None` when untimed.
+      log_prefix: Prefix for stderr lines sent to the task log.
+
+    Returns:
+      A `taskbridge.Finished` with the exit code, stderr tail and stop flag.
+
+    Raises:
+      taskbridge.Cancelled: If the session was cancelled.
+      asyncio.CancelledError: If the handler task was cancelled.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        env=env,
+        cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    err: list[str] = []
+
+    async def pump_out() -> None:
+        async for line in taskbridge.lines(proc.stdout):
+            with contextlib.suppress(Exception):
+                await on_line(line)
+
+    async def pump_err() -> None:
+        async for line in taskbridge.lines(proc.stderr):
+            text = line.decode("utf-8", "replace").rstrip()
+            err.append(text[:2000])
+            del err[:-50]
+            print(f"{log_prefix}{text}", file=sys.stderr, flush=True)
+            if text:
+                await session.log(f"{log_prefix}{text}"[:2000])
+
+    pumps: list[asyncio.Task[Any]] = []
+    if on_line is not None:
+        pumps.append(asyncio.create_task(pump_out()))
+    pumps.append(asyncio.create_task(pump_err()))
+    pump_set = set(pumps)
+    wait_task = asyncio.create_task(proc.wait())
+    cancelled_event = getattr(session, "cancelled", None)
+    cancel_task = (
+        asyncio.create_task(cancelled_event.wait())
+        if isinstance(cancelled_event, asyncio.Event)
+        else None
+    )
+    failure: BaseException | None = None
+    stopped = False
+    try:
+        waiting: set[asyncio.Task[Any]] = {wait_task, *pumps}
+        if cancel_task is not None:
+            waiting.add(cancel_task)
+        while True:
+            timeout = (
+                None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
+            done, _ = await asyncio.wait(
+                waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                stopped = True
+                print(
+                    f"{log_prefix}stopped at the time budget",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                await session.log(f"{log_prefix}stopped at the time budget")
+                break
+            if cancel_task is not None and cancel_task in done:
+                raise taskbridge.Cancelled()
+            if wait_task in done:
+                break
+            for task in done & pump_set:
+                if task.cancelled():
+                    raise asyncio.CancelledError()
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
+            waiting.difference_update(done)
+    except (taskbridge.Cancelled, asyncio.CancelledError) as exc:
+        failure = exc
+    finally:
+        await _shielded(_cleanup_process(proc, pumps, wait_task, cancel_task))
+    for pump in pumps:
+        if pump.done() and not pump.cancelled():
+            exc = pump.exception()
+            if isinstance(exc, (taskbridge.Cancelled, asyncio.CancelledError)):
+                failure = failure or exc
+    if failure is not None:
+        raise failure
+    code = proc.returncode if proc.returncode is not None and not stopped else -1
+    return taskbridge.Finished(code, "\n".join(err), stopped)
+
+
 async def solve(session: taskbridge.Session) -> str:
     """Runs Hermes on the task session and returns the final answer.
 
@@ -279,81 +518,100 @@ async def solve(session: taskbridge.Session) -> str:
     Returns:
       The final message produced by Hermes.
     """
-    with tempfile.TemporaryDirectory(
-        prefix="hermes-", ignore_cleanup_errors=True
-    ) as scratch:
-        home = pathlib.Path(scratch)
-        shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
-        # hermes saves long command output to a local file and points the model at
-        # it, but the model's file tools read the task container. A file at that
-        # directory's path turns this off.
-        (home / "cache").mkdir()
-        (home / "cache" / "terminal-output").touch()
-        query = home / "task.md"
-        query.write_text(session.instruction)
-        provider, model, model_env = model_provider()
-        async with taskbridge.Relay(session) as relay:
-            # written as JSON, which is valid YAML, so serve.py does not need PyYAML
-            (home / "config.yaml").write_text(
-                json.dumps(hermes_config(session, relay, model), indent=2)
-            )
-            # hermes would pick up OPENAI_* on its own; it gets the key only under the
-            # names its config reads (ANTHROPIC_API_KEY, OPENAI_KEY_ENV in model_env)
-            env = {
-                k: v
-                for k, v in relay.env().items()
-                if not k.startswith(("OPENAI_", "MODEL_"))
-            }
-            env.update(
-                model_env,
-                **TIMEOUT_ENV,
-                HERMES_HOME=str(home),
-                TERMINAL_ENV="task",
-                TERMINAL_CWD=session.workdir,
-                TASK_WORKDIR=session.workdir,
-                TASKBRIDGE_DIR=str(HERE),
-                NO_COLOR="1",
-                TERM="dumb",
-            )
-            argv = [
-                HERMES,
-                "--yolo",
-                "chat",
-                "--query-file",
-                str(query),
-                "--format",
-                "stream-json",
-                "--model",
-                os.environ["MODEL_NAME"],
-                "--provider",
-                provider,
-                "--ignore-rules",
-                "--source",
-                "tool",
-            ]
-            left = session.time_left()
-            if left is not None:
-                argv += ["--run-budget", str(run_budget(left))]
-            events = Events(session)
-            done = await taskbridge.run_process(
-                argv,
-                session,
-                env=env,
-                cwd=str(home),
-                on_line=events.on_line,
-                stop_before_sec=STOP_BEFORE_SEC,
-                log_prefix="hermes: ",
-            )
+    started = time.monotonic()
+    limits = getattr(session, "limits", None)
+    total = limits.get("agent_timeout_sec") if isinstance(limits, dict) else None
+    if isinstance(total, bool) or not isinstance(total, (int, float)) or total <= 0:
+        total = None
+    budget = plan_budget(total, started)
+    throttle_task_io(session)
+    events = Events(session)
+    done = taskbridge.Finished(-1, "")
+    cancelled = False
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="hermes-", ignore_cleanup_errors=True
+        ) as scratch:
+            home = pathlib.Path(scratch)
+            shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
+            # hermes saves long command output to a local file and points the model at
+            # it, but the model's file tools read the task container. A file at that
+            # directory's path turns this off.
+            (home / "cache").mkdir()
+            (home / "cache" / "terminal-output").touch()
+            query = home / "task.md"
+            query.write_text(session.instruction)
+            provider, model, model_env = model_provider()
+            async with taskbridge.Relay(session) as relay:
+                # written as JSON, which is valid YAML, so serve.py does not need PyYAML
+                (home / "config.yaml").write_text(
+                    json.dumps(hermes_config(session, relay, model), indent=2)
+                )
+                # hermes would pick up OPENAI_* on its own; it gets the key only under the
+                # names its config reads (ANTHROPIC_API_KEY, OPENAI_KEY_ENV in model_env)
+                env = {
+                    k: v
+                    for k, v in relay.env().items()
+                    if not k.startswith(("OPENAI_", "MODEL_"))
+                }
+                env.update(
+                    model_env,
+                    **TIMEOUT_ENV,
+                    HERMES_HOME=str(home),
+                    TERMINAL_ENV="task",
+                    TERMINAL_CWD=session.workdir,
+                    TASK_WORKDIR=session.workdir,
+                    TASKBRIDGE_DIR=str(HERE),
+                    NO_COLOR="1",
+                    TERM="dumb",
+                )
+                argv = [
+                    HERMES,
+                    "--yolo",
+                    "chat",
+                    "--query-file",
+                    str(query),
+                    "--format",
+                    "stream-json",
+                    "--model",
+                    os.environ["MODEL_NAME"],
+                    "--provider",
+                    provider,
+                    "--ignore-rules",
+                    "--source",
+                    "tool",
+                ]
+                if budget.deadline is not None:
+                    left = budget.deadline - time.monotonic()
+                    argv += ["--run-budget", str(run_budget(left))]
+                done = await _run_hermes(
+                    argv,
+                    session,
+                    env=env,
+                    cwd=str(home),
+                    on_line=events.on_line,
+                    deadline=budget.deadline,
+                    log_prefix="hermes: ",
+                )
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+        cancelled = True
     tokens = events.result.get("tokens")
     if isinstance(tokens, dict) and tokens:
         n = {k: v for k, v in tokens.items() if isinstance(v, int)}
         # input_tokens counts cached prompt tokens too
         read = n.get("cache_read", 0)
-        await session.usage(
-            os.environ["MODEL_NAME"],
-            cache_read_tokens=read,
-            output_tokens=n.get("output", 0),
-            input_tokens=n.get("input", 0) + read + n.get("cache_write", 0),
+        with contextlib.suppress(taskbridge.Cancelled, asyncio.CancelledError):
+            await session.usage(
+                os.environ["MODEL_NAME"],
+                cache_read_tokens=read,
+                output_tokens=n.get("output", 0),
+                input_tokens=n.get("input", 0) + read + n.get("cache_write", 0),
+            )
+    if cancelled:
+        return (
+            events.answer
+            or session.final_message
+            or "hermes stopped before its time budget."
         )
     return (
         events.answer

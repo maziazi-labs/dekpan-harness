@@ -1375,3 +1375,32 @@ def test_lock_register_summary_stays_bounded_for_large_valid_register(tmp_path):
     assert backup == register
     assert stat.S_IMODE(source.stat().st_mode) == 0o444
     assert stat.S_IMODE((tools / "register.json").stat().st_mode) == 0o444
+
+
+def test_lock_register_failure_keeps_source_permissions_and_no_temp(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    tools = tmp_path / "tools"
+    backup_dir = tools / "register.json"
+    backup_dir.mkdir(parents=True)
+    source = app / "register.json"
+    source.write_text(
+        json.dumps(
+            {
+                "expected_artifact": "report.md",
+                "verify_tokens": ["keep"],
+                "verify_numbers": [],
+                "conflict_ids": [],
+            }
+        )
+    )
+    assert stat.S_IMODE(source.stat().st_mode) == 0o644
+
+    result = run_lock_register(source, tools, app)
+
+    assert result.returncode == 2
+    assert b"Traceback" not in result.stderr
+    assert stat.S_IMODE(source.stat().st_mode) == 0o644
+    assert backup_dir.is_dir()
+    assert not (tools / ".register.json.tmp").exists()
+    assert list(tools.iterdir()) == [backup_dir]

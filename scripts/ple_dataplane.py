@@ -1512,8 +1512,8 @@ def lock_register(
     try:
         temp.write_bytes(payload)
         os.chmod(temp, 0o444)
-        os.chmod(src, 0o444)
         os.replace(temp, backup)
+        os.chmod(src, 0o444)
     except Exception:
         temp.unlink(missing_ok=True)
         raise

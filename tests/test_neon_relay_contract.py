@@ -571,6 +571,168 @@ def test_anthropic_fixture(monkeypatch, mock_upstream):
         ]
 
 
+@pytest.mark.parametrize("kind", ["neon", "custom"])
+def test_local_tool_schema_and_history_are_not_mutated(
+    monkeypatch, mock_upstream, kind
+):
+    if kind == "neon":
+        env_for_neon(monkeypatch, mock_upstream.server_port)
+        model = MODEL
+    else:
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+        monkeypatch.setenv("MODEL_NAME", "custom-model")
+        monkeypatch.setenv(
+            "MODEL_BASE_URL",
+            f"http://127.0.0.1:{mock_upstream.server_port}/v1",
+        )
+        monkeypatch.setenv("MODEL_API_KEY", UPSTREAM_KEY)
+        monkeypatch.delenv("SEND_REASONING_EFFORT", raising=False)
+        monkeypatch.setenv("MODEL_MAX_TOKENS", "8192")
+        model = "custom-model"
+    schema = {
+        "type": "object",
+        "properties": {
+            "reasoning": {"type": "string"},
+            "thinking": {"type": "boolean"},
+            "temperature": {"type": "number"},
+            "top_k": {"type": "integer"},
+            "q": {"type": "string"},
+        },
+        "required": ["reasoning", "thinking", "temperature", "top_k", "q"],
+    }
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "memo_tool",
+            "description": "Keep schema",
+            "parameters": schema,
+        },
+    }
+    arguments = json.dumps({"reasoning": "keep", "temperature": 20, "top_k": 3})
+    request = {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "look"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "memo_tool",
+                            "arguments": arguments,
+                        },
+                    }
+                ],
+            },
+        ],
+        "tools": [tool, {"type": "web_search_preview"}],
+        "thinkingBudget": 100,
+        "web_search_options": {},
+        "google_search": {},
+        "code_execution": {},
+        "cache_control": {"type": "ephemeral"},
+        "reasoning": {"effort": "low"},
+        "thinking": {"type": "enabled"},
+    }
+    with serve.ModelRelay(profile="MEMO") as relay:
+        status, _ = post(relay, "/v1/chat/completions", request, token=relay.token)
+    assert status == 200
+    payload = mock_upstream.calls[-1]["payload"]
+    assert payload["tools"] == [tool]
+    assert payload["tools"][0]["function"]["parameters"] == schema
+    assert payload["messages"][1]["tool_calls"][0]["function"]["arguments"] == arguments
+    assert not set(payload) & set(FORBIDDEN)
+    assert "thinking" not in payload and "reasoning" not in payload
+
+
+def test_anthropic_tool_schema_and_tool_use_input_are_not_mutated(
+    monkeypatch, mock_upstream
+):
+    port = mock_upstream.server_port
+    monkeypatch.setenv("MODEL_NAME", "claude-opus-5-5")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
+    monkeypatch.setenv("MODEL_BASE_URL", f"http://127.0.0.1:{port}/v1")
+    monkeypatch.setenv("MODEL_API_KEY", OPENAI_KEY)
+    monkeypatch.delenv("DESIGN_REASONING_EFFORT", raising=False)
+    schema = {
+        "type": "object",
+        "properties": {
+            "temperature": {"type": "number"},
+            "top_k": {"type": "integer"},
+            "city": {"type": "string"},
+        },
+        "required": ["temperature"],
+    }
+    tool_use_input = {"temperature": 20, "top_k": 3}
+    tool = {
+        "name": "weather",
+        "description": "Weather",
+        "input_schema": schema,
+    }
+    request = {
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "weather?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "weather",
+                        "input": tool_use_input,
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "sunny",
+                    }
+                ],
+            },
+        ],
+        "tools": [tool, {"type": "web_search_20250305", "name": "web_search"}],
+        "temperature": 0.5,
+        "top_p": 0.9,
+        "top_k": 5,
+        "budget_tokens": 100,
+        "thinking": {"type": "enabled", "budget_tokens": 100},
+        "tool_choice": {"type": "any"},
+    }
+    with serve.ModelRelay(profile="DESIGN") as relay:
+        status, _ = post(
+            relay,
+            "/v1/messages",
+            request,
+            headers={
+                "x-api-key": relay.token,
+                "anthropic-version": "2023-06-01",
+            },
+        )
+    assert status == 200
+    body = mock_upstream.calls[-1]["payload"]
+    assert body["tools"] == [tool]
+    assert body["tools"][0]["input_schema"] == schema
+    assert body["messages"][1]["content"][0]["input"] == tool_use_input
+    for field in (
+        "temperature",
+        "top_p",
+        "top_k",
+        "budget_tokens",
+        "thinking",
+        "tool_choice",
+    ):
+        assert field not in body
+
+
 def test_submission_installs_thinking_patch():
     manifest = Path(__file__).resolve().parents[1] / "submission.yaml"
     assert "thinking_patch.py /opt/harness/hermes" in manifest.read_text()

@@ -239,19 +239,47 @@ def max_output_tokens(kind: str | None = None) -> int | None:
     return None
 
 
-def _strip_fields(value: Any, names: tuple[str, ...]) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _strip_fields(child, names)
-            for key, child in value.items()
-            if key not in names
-        }
-    if isinstance(value, list):
-        return [_strip_fields(child, names) for child in value]
-    return value
+def _top_fields(payload: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if key not in names}
 
 
-def _local_tools(tools: Any, *, anthropic: bool = False) -> list[dict[str, Any]]:
+def _clean_blocks(blocks: Any, names: tuple[str, ...]) -> Any:
+    """Strips control keys from request blocks, never from tool data."""
+    if not isinstance(blocks, list):
+        return blocks
+    cleaned = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            cleaned.append(block)
+            continue
+        item = {key: value for key, value in block.items() if key not in names}
+        if block.get("type") != "tool_use" and isinstance(item.get("content"), list):
+            item["content"] = _clean_blocks(item["content"], names)
+        cleaned.append(item)
+    return cleaned
+
+
+def _clean_messages(messages: Any, names: tuple[str, ...]) -> Any:
+    if not isinstance(messages, list):
+        return messages
+    cleaned = []
+    for message in messages:
+        if not isinstance(message, dict):
+            cleaned.append(message)
+            continue
+        item = {key: value for key, value in message.items() if key not in names}
+        if isinstance(item.get("content"), list):
+            item["content"] = _clean_blocks(item["content"], names)
+        cleaned.append(item)
+    return cleaned
+
+
+def _local_tools(
+    tools: Any,
+    names: tuple[str, ...],
+    *,
+    anthropic: bool = False,
+) -> list[dict[str, Any]]:
     kept = []
     for tool in tools if isinstance(tools, list) else []:
         if not isinstance(tool, dict):
@@ -262,13 +290,17 @@ def _local_tools(tools: Any, *, anthropic: bool = False) -> list[dict[str, Any]]
                 and isinstance(tool.get("name"), str)
                 and isinstance(tool.get("input_schema"), dict)
             ):
-                kept.append(tool)
+                kept.append({k: v for k, v in tool.items() if k not in names})
         elif (
             tool.get("type") == "function"
             and isinstance(tool.get("function"), dict)
             and isinstance(tool["function"].get("name"), str)
         ):
-            kept.append(tool)
+            item = {k: v for k, v in tool.items() if k not in names}
+            item["function"] = {
+                k: v for k, v in tool["function"].items() if k not in names
+            }
+            kept.append(item)
     return kept
 
 
@@ -423,9 +455,11 @@ class ModelRelay:
         return self._openai_payload(payload)
 
     def _openai_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        out = _strip_fields(payload, NON_ANTHROPIC_STRIP)
+        out = _top_fields(payload, NON_ANTHROPIC_STRIP)
+        if "messages" in out:
+            out["messages"] = _clean_messages(out["messages"], NON_ANTHROPIC_STRIP)
         out["model"] = self.model
-        tools = _local_tools(out.get("tools"))
+        tools = _local_tools(out.get("tools"), NON_ANTHROPIC_STRIP)
         if tools:
             out["tools"] = tools
         else:
@@ -435,7 +469,7 @@ class ModelRelay:
         if self.kind != "custom" or self.send_effort:
             out["reasoning_effort"] = self.effort()
         if self.kind == "anthropic":
-            out = _strip_fields(out, ANTHROPIC_STRIP)
+            out = _top_fields(out, ANTHROPIC_STRIP)
             _drop_required_tool_choice(out)
             out = _mark_openai_cache(out)
         limit = self.max_output_tokens
@@ -455,12 +489,14 @@ class ModelRelay:
         return out
 
     def _anthropic_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        out = _strip_fields(payload, ANTHROPIC_WIRE_STRIP)
+        out = _top_fields(payload, ANTHROPIC_WIRE_STRIP)
+        if "messages" in out:
+            out["messages"] = _clean_messages(out["messages"], ANTHROPIC_WIRE_STRIP)
         out["model"] = self.model
         thinking = out.get("thinking")
         if isinstance(thinking, dict) and thinking.get("type") == "enabled":
             out.pop("thinking", None)
-        tools = _local_tools(out.get("tools"), anthropic=True)
+        tools = _local_tools(out.get("tools"), ANTHROPIC_WIRE_STRIP, anthropic=True)
         if tools:
             out["tools"] = tools
         else:

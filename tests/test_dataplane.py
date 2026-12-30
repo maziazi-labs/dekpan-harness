@@ -735,6 +735,27 @@ def test_conflicts_bounded_to_150_entries_and_20kb(tmp_path):
     assert len(view["conflicts"]) == 150
     assert encoded_len(view["conflicts"]) <= dataplane.MAX_CONFLICTS_BYTES
     assert any("conflicts truncated" in line for line in view["warnings"])
+    truncated = json.loads(run_lookup(tools, "RFI 250", "--top-k", "1").stdout)
+    assert truncated["count"] == 1
+    assert truncated["matches"][0]["anchor"] == "many.txt:251"
+    assert truncated["matches"][0]["text"] == "RFI 250 accepted"
+
+
+def test_index_truncation_warns_at_limit(tmp_path):
+    source = tmp_path / "app"
+    source.mkdir()
+    lines = [
+        f"RFI {index} accepted" for index in range(dataplane.MAX_INDEX_ENTRIES + 1)
+    ]
+    (source / "huge.txt").write_text("\n".join(lines) + "\n")
+    tools = tmp_path / "tools"
+
+    result = run_digest(source, tools)
+
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert len(view["conflicts"]) == 150
+    assert any("index truncated at" in line for line in view["warnings"])
 
 
 def test_lookup_output_stays_within_12kb(tmp_path):

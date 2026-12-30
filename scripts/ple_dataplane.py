@@ -35,6 +35,8 @@ MAX_LOOKUP_BYTES = 12 * 1024
 MAX_TABLE_ROWS = 50
 MAX_TABLE_COLS = 20
 MAX_CONFLICT_ENTRIES = 150
+MAX_INDEX_ENTRIES = 5000
+MAX_INDEX_BYTES = 4 * 1024 * 1024
 MAX_TOP_K = 50
 MAX_QUERY_CHARS = 200
 MAX_QUERY_TOKENS = 16
@@ -112,6 +114,7 @@ class Parsed:
     tables: list[dict[str, Any]] = field(default_factory=list)
     cad: list[dict[str, Any]] = field(default_factory=list)
     conflicts: list[dict[str, Any]] = field(default_factory=list)
+    conflicts_truncated: bool = False
     flags: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -180,10 +183,11 @@ def _conflict_kind(text: str) -> str | None:
 
 
 def _scan_conflict(parsed: Parsed, rel: str, line: int, text: str) -> None:
-    if len(parsed.conflicts) >= MAX_RULES_PER_FILE:
-        return
     kind = _conflict_kind(text)
     if kind is None:
+        return
+    if len(parsed.conflicts) >= MAX_INDEX_ENTRIES:
+        parsed.conflicts_truncated = True
         return
     token = hashlib.sha256(f"{rel}\n{line}\n{text}".encode()).hexdigest()[:12]
     parsed.conflicts.append(
@@ -860,6 +864,7 @@ def digest(
     tables = _BoundedList(MAX_TABLES_BYTES)
     cad = _BoundedList(MAX_CAD_BYTES)
     conflicts = _BoundedList(MAX_CONFLICTS_BYTES, MAX_CONFLICT_ENTRIES)
+    indexed = _BoundedList(MAX_INDEX_BYTES, MAX_INDEX_ENTRIES)
     warnings: list[str] = []
     hashes: dict[str, str] = {}
 
@@ -908,6 +913,8 @@ def digest(
         parsed = _parse_with_timeout(path, rel, kind, timeout)
         for message in parsed.warnings:
             _warn(warnings, message)
+        if parsed.conflicts_truncated:
+            _warn(warnings, f"{rel}: index truncated at {MAX_INDEX_ENTRIES} entries")
         entry["status"] = parsed.status
         if parsed.flags:
             entry["flags"] = parsed.flags
@@ -916,6 +923,7 @@ def digest(
             rules.add(rule)
         for conflict in parsed.conflicts:
             conflicts.add(conflict)
+            indexed.add(conflict)
         for table in parsed.tables:
             tables.add(table)
         for item in parsed.cad:
@@ -927,6 +935,7 @@ def digest(
         ("tables", tables),
         ("cad", cad),
         ("conflicts", conflicts),
+        ("index", indexed),
     )
     for name, section in sections:
         if section.dropped:
@@ -940,7 +949,7 @@ def digest(
 
     tools.mkdir(parents=True, exist_ok=True)
     try:
-        _build_index(tools / "index.db", conflicts.items)
+        _build_index(tools / "index.db", indexed.items)
     except (OSError, sqlite3.Error) as exc:
         _warn(warnings, f"index.db: {_short(exc)}")
     full = {

@@ -213,7 +213,8 @@ def mock_neon(script, *, expected_effort="medium"):
 def _run_shell(command, cwd, timeout):
     try:
         result = subprocess.run(
-            ["bash", "-c", command],
+            ["bash", "-s"],
+            input=command,
             cwd=cwd,
             capture_output=True,
             text=True,

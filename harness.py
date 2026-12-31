@@ -37,12 +37,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import math
 import os
 import pathlib
 import re
 import shlex
+import sys
 import time
 from typing import Any
 
@@ -55,6 +57,11 @@ WORK_DIR = "/tmp/_ple_work"
 HELPER_PATH = f"{TOOLS_DIR}/ple_dataplane.py"
 DIGEST_SPILL_PATH = f"{WORK_DIR}/digest.json"
 DIGEST_ENV = "ENABLE_DIGEST_REGISTER"
+ABLATION_EXPORT_ENV = "EXPORT_PRE_GATE_FOR_ABLATION"
+ABLATION_LOCAL_DIR_ENV = "ABLATION_LOCAL_EXPORT_DIR"
+ABLATION_DIRNAME = ".ple_ablation_pre_gate"
+ABLATION_SNAPSHOT_DIR = "/tmp/_ple_snapshots"
+ABLATION_MESSAGE_FILE = f"{WORK_DIR}/pre_gate_final_message.txt"
 PROFILES = ("MEMO", "DESIGN", "HYBRID")
 
 _MEMO_CUES = re.compile(
@@ -377,6 +384,8 @@ async def prepare_query(
     Returns:
       The assembled query text.
     """
+    if ablation_export_enabled():
+        _install_ablation_hook(session)
     if not digest_enabled():
         return build_query(instruction, profile, status="disabled")
     if not isinstance(digest_seconds, (int, float)) or digest_seconds <= 0:
@@ -384,3 +393,434 @@ async def prepare_query(
     deadline = time.monotonic() + float(digest_seconds)
     output, status = await _run_digest(session, deadline)
     return build_query(instruction, profile, digest=output, status=status)
+
+
+_CAPTURE_SCRIPT = r"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path, PurePosixPath
+
+SHA = re.compile(r"[0-9a-f]{64}")
+
+
+def safe_rel(value):
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("unsafe snapshot path")
+    if "\\" in value or value.startswith("/") or value.endswith("/"):
+        raise ValueError("unsafe snapshot path")
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise ValueError("unsafe snapshot path")
+    return value
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--snapshot", required=True)
+    parser.add_argument("--capture", required=True)
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--message-file", required=True)
+    args = parser.parse_args()
+    snap = Path(args.snapshot)
+    if snap.is_symlink() or not snap.is_dir():
+        raise ValueError("missing pre-gate snapshot")
+    manifest_path = snap / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("missing pre-gate snapshot manifest")
+    snapshot = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+        raise ValueError("corrupt pre-gate snapshot manifest")
+    if snapshot.get("label") != "pre_gate":
+        raise ValueError("unexpected pre-gate snapshot label")
+    root = Path(args.root).resolve()
+    recorded = snapshot.get("root")
+    if not isinstance(recorded, str) or Path(recorded).resolve() != root:
+        raise ValueError("pre-gate snapshot root mismatch")
+    files = snapshot.get("files")
+    stored = snapshot.get("stored")
+    deleted = snapshot.get("deleted")
+    if not isinstance(files, dict):
+        raise ValueError("corrupt pre-gate snapshot files")
+    if not isinstance(stored, dict) or not set(stored) <= set(files):
+        raise ValueError("corrupt pre-gate snapshot stored files")
+    for rel in files:
+        safe_rel(rel)
+    clean = {}
+    for rel, sha in stored.items():
+        safe_rel(rel)
+        if not isinstance(sha, str) or SHA.fullmatch(sha) is None:
+            raise ValueError("corrupt pre-gate snapshot hash")
+        if files.get(rel) != sha:
+            raise ValueError("corrupt pre-gate snapshot hash")
+        clean[rel] = sha
+    if not isinstance(deleted, list):
+        raise ValueError("corrupt pre-gate snapshot deletions")
+    removed = [safe_rel(rel) for rel in deleted]
+    if len(set(removed)) != len(removed) or set(removed) & set(files):
+        raise ValueError("corrupt pre-gate snapshot deletions")
+    src_files = snap / "files"
+    if src_files.is_symlink() or not src_files.is_dir():
+        raise ValueError("missing pre-gate snapshot files")
+    message_file = Path(args.message_file)
+    if message_file.is_symlink() or not message_file.is_file():
+        raise ValueError("missing pre-gate message")
+    message = message_file.read_bytes()
+    capture = Path(args.capture)
+    if capture.is_symlink():
+        raise ValueError("unsafe pre-gate capture path")
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    temp = capture.parent / ("." + capture.name + ".tmp")
+    if temp.is_symlink():
+        temp.unlink()
+    elif temp.exists():
+        shutil.rmtree(temp)
+    try:
+        files_dir = temp / "files"
+        files_dir.mkdir(parents=True)
+        base = src_files.resolve()
+        for rel, sha in sorted(clean.items()):
+            source = src_files / rel
+            if source.is_symlink() or not source.is_file():
+                raise ValueError("missing snapshot file: " + rel)
+            if not source.resolve().is_relative_to(base):
+                raise ValueError("unsafe snapshot file: " + rel)
+            if sha256(source) != sha:
+                raise ValueError("corrupt snapshot file: " + rel)
+            target = files_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            if sha256(target) != sha:
+                raise ValueError("snapshot copy mismatch: " + rel)
+        (temp / "deleted.txt").write_text(
+            "".join(str(PurePosixPath(recorded) / rel) + "\n" for rel in sorted(removed)),
+            encoding="utf-8",
+        )
+        (temp / "pre_gate_final_message.txt").write_bytes(message)
+        manifest = {
+            "version": 1,
+            "label": "pre_gate",
+            "root": recorded,
+            "files": clean,
+            "deleted": sorted(removed),
+            "present": sorted(files),
+            "final_message": {
+                "sha256": hashlib.sha256(message).hexdigest(),
+                "bytes": len(message),
+            },
+        }
+        (temp / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        if capture.exists():
+            shutil.rmtree(capture)
+        os.replace(temp, capture)
+    except Exception:
+        if temp.exists():
+            shutil.rmtree(temp, ignore_errors=True)
+        raise
+    print(
+        json.dumps(
+            {
+                "capture": str(capture),
+                "files": len(clean),
+                "deleted": len(removed),
+                "message_bytes": len(message),
+            },
+            sort_keys=True,
+        )
+    )
+
+
+try:
+    run()
+except Exception as exc:
+    print(f"capture failed: {exc}", file=sys.stderr)
+    sys.exit(1)
+"""
+
+
+def ablation_export_enabled() -> bool:
+    """Returns whether pre-gate ablation capture is enabled."""
+    return os.environ.get(ABLATION_EXPORT_ENV) == "1"
+
+
+def _ablation_rel(value: Any) -> str:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError(f"unsafe snapshot path: {value!r}")
+    if "\\" in value or value.startswith("/") or value.endswith("/"):
+        raise ValueError(f"unsafe snapshot path: {value!r}")
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise ValueError(f"unsafe snapshot path: {value!r}")
+    return value
+
+
+def _ablation_root(session: Any, workdir: str | None = None) -> str:
+    root = (workdir or getattr(session, "workdir", None) or "/app").rstrip("/")
+    return root or "/"
+
+
+def _ablation_dir(session: Any, workdir: str | None = None) -> str:
+    root = _ablation_root(session, workdir)
+    return f"/{ABLATION_DIRNAME}" if root == "/" else f"{root}/{ABLATION_DIRNAME}"
+
+
+def _ablation_view(result: Any) -> dict[str, Any] | None:
+    if not isinstance(result, dict) or result.get("ok") is False:
+        return None
+    if result.get("timed_out"):
+        return None
+    if result.get("exit_code", 0) not in (0, None):
+        return None
+    output = result.get("output", result.get("stdout", ""))
+    if not isinstance(output, str):
+        return None
+    for line in reversed(output.strip().splitlines()):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+async def capture_pre_gate_ablation(
+    session: Any,
+    final_message: str,
+    workdir: str | None = None,
+    *,
+    timeout_sec: int = 120,
+) -> dict[str, Any] | None:
+    """Copies the saved pre_gate delta, deletions and message under workdir.
+
+    The capture is a self-contained snapshot for local A1/A2 reconstruction:
+    ``/app/.ple_ablation_pre_gate/`` holds ``files/`` (pre-gate delta),
+    ``deleted.txt``, ``pre_gate_final_message.txt`` and ``manifest.json``.
+    Returns the capture summary, or `None` when disabled or unavailable.
+    """
+    if not ablation_export_enabled():
+        return None
+    root = _ablation_root(session, workdir)
+    message = final_message if isinstance(final_message, str) else ""
+    prep = await session.exec(f"mkdir -p {shlex.quote(WORK_DIR)}", timeout_sec=30)
+    if not isinstance(prep, dict) or prep.get("ok") is False:
+        return None
+    if prep.get("timed_out") or prep.get("exit_code", 0) not in (0, None):
+        return None
+    await session.write_file(ABLATION_MESSAGE_FILE, message.encode("utf-8"))
+    command = (
+        f"python3 -I -c {shlex.quote(_CAPTURE_SCRIPT)} "
+        f"--snapshot {shlex.quote(ABLATION_SNAPSHOT_DIR + '/pre_gate')} "
+        f"--capture {shlex.quote(_ablation_dir(session, root))} "
+        f"--root {shlex.quote(root)} "
+        f"--message-file {shlex.quote(ABLATION_MESSAGE_FILE)}"
+    )
+    view = _ablation_view(await session.exec(command, timeout_sec=timeout_sec))
+    if view is None:
+        return None
+    local = os.environ.get(ABLATION_LOCAL_DIR_ENV, "").strip()
+    if local:
+        retrieved = await retrieve_pre_gate_ablation(session, local, workdir=root)
+        if retrieved is not None:
+            view["local"] = retrieved
+    return view
+
+
+def _ablation_manifest(raw: bytes) -> dict[str, Any]:
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError("corrupt pre-gate manifest")
+    if data.get("label") != "pre_gate":
+        raise ValueError("unexpected pre-gate label")
+    root = data.get("root")
+    if not isinstance(root, str) or not root.startswith("/"):
+        raise ValueError("unsafe pre-gate root")
+    files = data.get("files")
+    present = data.get("present")
+    deleted = data.get("deleted")
+    message = data.get("final_message")
+    if not isinstance(files, dict) or not isinstance(present, list):
+        raise TypeError("corrupt pre-gate manifest")
+    if not isinstance(deleted, list) or not isinstance(message, dict):
+        raise TypeError("corrupt pre-gate manifest")
+    clean = {}
+    for rel, sha in files.items():
+        _ablation_rel(rel)
+        if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
+            raise ValueError("corrupt pre-gate hash")
+        clean[rel] = sha
+    present_clean = [_ablation_rel(rel) for rel in present]
+    deleted_clean = [_ablation_rel(rel) for rel in deleted]
+    if len(set(present_clean)) != len(present_clean):
+        raise ValueError("corrupt pre-gate files")
+    if len(set(deleted_clean)) != len(deleted_clean):
+        raise ValueError("corrupt pre-gate deletions")
+    if not set(clean) <= set(present_clean) or set(deleted_clean) & set(present_clean):
+        raise ValueError("corrupt pre-gate manifest")
+    if not isinstance(message.get("sha256"), str) or not isinstance(
+        message.get("bytes"), int
+    ):
+        raise TypeError("corrupt pre-gate message")
+    return {
+        "root": root,
+        "files": clean,
+        "deleted": deleted_clean,
+        "present": present_clean,
+        "final_message": message,
+    }
+
+
+def _sha256_bytes(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+async def retrieve_pre_gate_ablation(
+    session: Any, local_dir: str | os.PathLike[str], workdir: str | None = None
+) -> dict[str, Any] | None:
+    """Reads the container capture into `local_dir` before teardown."""
+    capture = _ablation_dir(session, workdir)
+    try:
+        manifest_bytes = await session.read_file(f"{capture}/manifest.json")
+        manifest = _ablation_manifest(manifest_bytes)
+        files: dict[str, bytes] = {}
+        for rel, sha in manifest["files"].items():
+            data = await session.read_file(f"{capture}/files/{rel}")
+            if _sha256_bytes(data) != sha:
+                raise ValueError(f"corrupt captured file: {rel}")
+            files[rel] = data
+        message = await session.read_file(f"{capture}/pre_gate_final_message.txt")
+        expected = manifest["final_message"]
+        if (
+            _sha256_bytes(message) != expected["sha256"]
+            or len(message) != expected["bytes"]
+        ):
+            raise ValueError("corrupt captured message")
+    except Exception:  # noqa: BLE001 - unreadable captures degrade to no retrieval
+        return None
+    target = pathlib.Path(local_dir)
+    try:
+        if target.exists() and not target.is_dir():
+            raise ValueError("local export target is not a directory")
+        (target / "files").mkdir(parents=True, exist_ok=True)
+        for rel, data in files.items():
+            path = target / "files" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        (target / "manifest.json").write_bytes(manifest_bytes)
+        (target / "pre_gate_final_message.txt").write_bytes(message)
+        (target / "deleted.txt").write_text(
+            "".join(
+                f"{manifest['root'].rstrip('/')}/{rel}\n"
+                for rel in sorted(manifest["deleted"])
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        return None
+    return {
+        "path": str(target),
+        "files": len(files),
+        "deleted": len(manifest["deleted"]),
+        "message_bytes": len(message),
+    }
+
+
+def _is_snapshot_command(command: Any, action: str) -> bool:
+    if not isinstance(command, str):
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    for index in range(len(tokens) - 2):
+        if tokens[index : index + 3] == ["snapshot", action, "pre_gate"]:
+            return True
+    return False
+
+
+def _watch_events_answer(session: Any) -> None:
+    """Records serve.Events.answer on the session for pre-gate capture."""
+    serve = sys.modules.get("serve")
+    events = getattr(serve, "Events", None)
+    prop = getattr(events, "answer", None)
+    getter = getattr(prop, "fget", None)
+    if getter is None or getattr(getter, "_ple_ablation_wrapped", False):
+        return
+
+    def answer(self: Any) -> str:
+        text = getter(self)
+        with contextlib.suppress(Exception):
+            self.session._ple_ablation_message = text if isinstance(text, str) else ""
+        return text
+
+    answer._ple_ablation_wrapped = True  # type: ignore[attr-defined]
+    events.answer = property(answer)
+
+
+async def _capture_quiet(session: Any, message: str) -> None:
+    try:
+        await capture_pre_gate_ablation(session, message, timeout_sec=120)
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+        raise
+    except Exception:  # noqa: BLE001 - capture never fails the task
+        return
+
+
+def _install_ablation_hook(session: Any) -> None:
+    """Wraps `session.exec` so a pre_gate snapshot is exported on success."""
+    if getattr(session, "_ple_ablation_hook", False):
+        return
+    original_exec = getattr(session, "exec", None)
+    if not callable(original_exec):
+        return
+    session._ple_ablation_hook = True
+    _watch_events_answer(session)
+
+    async def exec_(command: str, timeout_sec: int = 120) -> Any:
+        result = await original_exec(command, timeout_sec=timeout_sec)
+        action = next(
+            (
+                name
+                for name in ("save", "restore")
+                if _is_snapshot_command(command, name)
+            ),
+            None,
+        )
+        if (
+            action is not None
+            and isinstance(result, dict)
+            and result.get("ok") is not False
+            and not result.get("timed_out")
+            and result.get("exit_code", 0) in (0, None)
+        ):
+            stored = getattr(session, "_ple_ablation_message", None)
+            if action == "save":
+                if not stored:
+                    stored = getattr(session, "final_message", "") or ""
+                if not isinstance(stored, str):
+                    stored = ""
+                session._ple_ablation_pre_gate_message = stored
+            else:
+                previous = getattr(session, "_ple_ablation_pre_gate_message", None)
+                if isinstance(previous, str):
+                    stored = previous
+                elif not isinstance(stored, str):
+                    stored = getattr(session, "final_message", "") or ""
+            await _capture_quiet(session, stored)
+        return result
+
+    session.exec = exec_

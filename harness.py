@@ -808,10 +808,18 @@ def _install_ablation_hook(session: Any) -> None:
             and result.get("exit_code", 0) in (0, None)
         ):
             stored = getattr(session, "_ple_ablation_message", None)
-            if action == "save" and not stored:
-                stored = getattr(session, "final_message", "") or ""
-            if not isinstance(stored, str):
-                stored = getattr(session, "final_message", "") or ""
+            if action == "save":
+                if not stored:
+                    stored = getattr(session, "final_message", "") or ""
+                if not isinstance(stored, str):
+                    stored = ""
+                session._ple_ablation_pre_gate_message = stored
+            else:
+                previous = getattr(session, "_ple_ablation_pre_gate_message", None)
+                if isinstance(previous, str):
+                    stored = previous
+                elif not isinstance(stored, str):
+                    stored = getattr(session, "final_message", "") or ""
             await _capture_quiet(session, stored)
         return result
 

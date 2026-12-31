@@ -358,6 +358,53 @@ def test_prepare_query_hook_captures_only_pre_gate_and_retrieves_locally(
     assert (capture / "pre_gate_final_message.txt").read_bytes() == A1_MESSAGE.encode()
 
 
+@pytest.mark.parametrize("repair_message", ["repair message", ""])
+def test_restore_recapture_keeps_pre_gate_message(
+    tmp_path, monkeypatch, repair_message
+):
+    patch_harness(monkeypatch, tmp_path)
+    monkeypatch.delenv("ENABLE_DIGEST_REGISTER", raising=False)
+    app = tmp_path / "app"
+    _snap = write_snapshot(tmp_path, app)
+    fake = tmp_path / "fake_helper.py"
+    fake.write_text(
+        "import json, sys; print(json.dumps({'label': sys.argv[2], 'ok': True}))\n",
+        encoding="utf-8",
+    )
+    import serve
+
+    session = LocalSession(app, final_message="")
+    asyncio.run(harness.prepare_query(session, "instruction", "MEMO", digest_seconds=0))
+    events = serve.Events(session)
+    asyncio.run(
+        events.on_line(json.dumps({"type": "result", "text": A1_MESSAGE}).encode())
+    )
+    assert events.answer == A1_MESSAGE
+    saved = asyncio.run(
+        session.exec(f"{sys.executable} {fake} snapshot save pre_gate --source {app}")
+    )
+    assert saved["exit_code"] == 0
+    capture = app / harness.ABLATION_DIRNAME
+    assert (capture / "pre_gate_final_message.txt").read_bytes() == A1_MESSAGE.encode()
+    repair_events = serve.Events(session)
+    asyncio.run(
+        repair_events.on_line(
+            json.dumps({"type": "result", "text": repair_message}).encode()
+        )
+    )
+    assert repair_events.answer == repair_message
+    import shutil
+
+    shutil.rmtree(capture)
+    restored = asyncio.run(
+        session.exec(
+            f"{sys.executable} {fake} snapshot restore pre_gate --source {app}"
+        )
+    )
+    assert restored["exit_code"] == 0
+    assert (capture / "pre_gate_final_message.txt").read_bytes() == A1_MESSAGE.encode()
+
+
 def test_events_answer_is_recorded_for_pre_gate_capture(tmp_path, monkeypatch):
     patch_harness(monkeypatch, tmp_path)
     monkeypatch.delenv("ENABLE_DIGEST_REGISTER", raising=False)

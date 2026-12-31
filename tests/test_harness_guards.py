@@ -1,6 +1,7 @@
 """Harness guards: task I/O cap, time budget, and Hermes cancellation cleanup."""
 
 import asyncio
+import base64
 import importlib.util
 import json
 import os
@@ -1576,3 +1577,482 @@ def test_non_200_model_responses_do_not_count_as_pure_text_turns(tmp_path, monke
         thread.join(timeout=5)
     assert guard.terminated
     assert guard.reason == "three pure-text turns"
+
+
+class RepairSession:
+    """Fake task session for deterministic gate repair scenarios."""
+
+    def __init__(self, files=None, *, time_left_value=600):
+        self.instruction = "produce report"
+        self.workdir = "/app"
+        self.mcp_servers = []
+        self.limits = {"agent_timeout_sec": 3600}
+        self.final_message = ""
+        self.files = dict(files or {"report.txt": "original"})
+        self.snapshots = {}
+        self.commands = []
+        self.time_left_value = time_left_value
+        self.phase = "before"
+        self.before_cover = repair_coverage([1, 2, 2, 1], defects=True)
+        self.after_cover = repair_coverage([1, 3, 3, 2], defects=False)
+        self.before_gate = repair_gate(True)
+        self.after_gate = repair_gate(True)
+        self.after_fail = False
+        self.restores = 0
+        self.mcp_calls = []
+        self.log = AsyncMock()
+        self.usage = AsyncMock()
+
+    def time_left(self):
+        return self.time_left_value
+
+    async def request(self, kind, **fields):
+        if kind == "http":
+            self.mcp_calls.append(fields)
+        return {"ok": True}
+
+    async def exec(self, command, timeout_sec=120):
+        self.commands.append(command)
+        if "snapshot save pre_gate" in command:
+            self.snapshots["pre_gate"] = dict(self.files)
+            view = {"label": "pre_gate", "files": len(self.files)}
+            return {"exit_code": 0, "output": json.dumps(view) + "\n"}
+        if "snapshot restore pre_gate" in command:
+            self.files = dict(self.snapshots["pre_gate"])
+            self.restores += 1
+            return {"exit_code": 0, "output": json.dumps({"verified": True}) + "\n"}
+        if "snapshot save last_valid" in command:
+            return {"exit_code": 0, "output": json.dumps({"label": "last_valid"})}
+        if "snapshot restore last_valid" in command:
+            return {"exit_code": 1, "output": ""}
+        if " file_gate " in command:
+            view = self.after_gate if self.phase == "after" else self.before_gate
+            if self.after_fail and self.phase == "after":
+                return {"exit_code": 2, "output": ""}
+            return {"exit_code": 0, "output": json.dumps(view)}
+        if " verify_coverage " in command:
+            view = self.after_cover if self.phase == "after" else self.before_cover
+            if self.after_fail and self.phase == "after":
+                return {"exit_code": 2, "output": ""}
+            return {"exit_code": 0, "output": json.dumps(view)}
+        return {"exit_code": 0, "output": "{}"}
+
+
+def repair_gate(ok, *, targets=None):
+    return {
+        "pass": ok,
+        "targets": targets
+        or [{"path": "report.txt", "status": "ok" if ok else "missing"}],
+        "defects": []
+        if ok
+        else [
+            {
+                "status": "CONFIRMED_DEFECT",
+                "bound": "FILE_GATE",
+                "code": "missing_deliverable",
+                "target": "report.txt",
+                "message": "deliverable missing",
+            }
+        ],
+    }
+
+
+def repair_coverage(rank, *, defects, code="verify_number"):
+    items = (
+        [
+            {
+                "status": "CONFIRMED_DEFECT",
+                "bound": "HARD",
+                "code": code,
+                "target": "report.txt",
+                "message": "required value missing",
+            }
+        ]
+        if defects
+        else []
+    )
+    return {
+        "status": "CONFIRMED_DEFECT" if defects else "CLEAN",
+        "pass": not defects,
+        "rank": rank,
+        "defects": items,
+        "file_gate": repair_gate(not defects),
+    }
+
+
+def install_repair_env(monkeypatch):
+    monkeypatch.setenv("ENABLE_GATE_REPAIR", "1")
+    monkeypatch.delenv("ENABLE_DIGEST_REGISTER", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
+    monkeypatch.setenv("MODEL_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("MODEL_API_KEY", "fake-key")
+
+
+def install_fake_repair_runs(monkeypatch, session, runs):
+    calls = []
+
+    async def fake_run(argv, run_session, **kwargs):
+        query = Path(argv[argv.index("--query-file") + 1]).read_text()
+        index = len(calls)
+        calls.append(query)
+        run = runs[index] if index < len(runs) else runs[-1]
+        if "phase" in run:
+            session.phase = run["phase"]
+        if "files" in run:
+            session.files = dict(run["files"])
+        if "final_message" in run:
+            session.final_message = run["final_message"]
+        if "result_text" in run:
+            await kwargs["on_line"](
+                json.dumps({"type": "result", "text": run["result_text"]}).encode()
+            )
+        if "text" in run:
+            await kwargs["on_line"](
+                json.dumps({"type": "text", "text": run["text"]}).encode()
+            )
+        for event in run.get("events", []):
+            await kwargs["on_line"](json.dumps(event).encode())
+        if "call" in run:
+            await run["call"]()
+        if run.get("cancel"):
+            raise taskbridge.Cancelled()
+        return taskbridge.Finished(run.get("code", 0), "", False)
+
+    monkeypatch.setattr(serve, "_run_hermes", fake_run)
+    return calls
+
+
+def test_repair_budget_thresholds_are_inclusive(monkeypatch):
+    assert serve.repair_budget_ok(120, 5_000_000)
+    assert not serve.repair_budget_ok(119.999, 5_000_000)
+    assert not serve.repair_budget_ok(120, 4_999_999)
+    assert not serve.repair_budget_ok(True, 5_000_000)
+    monkeypatch.setenv("ENABLE_GATE_REPAIR", "1")
+    ledger = serve.TokenLedger()
+    session = SimpleNamespace(time_left=lambda: 120)
+    assert serve.repair_allowed(session, ledger, 3600, time.monotonic())
+    session = SimpleNamespace(time_left=lambda: 119.999)
+    assert not serve.repair_allowed(session, ledger, 3600, time.monotonic())
+    ledger.spent = serve.HARD_TOKEN_CAP - 5_000_000
+    session = SimpleNamespace(time_left=lambda: 120)
+    assert serve.repair_allowed(session, ledger, 3600, time.monotonic())
+    ledger.spent += 1
+    assert not serve.repair_allowed(session, ledger, 3600, time.monotonic())
+    monkeypatch.delenv("ENABLE_GATE_REPAIR")
+    ledger.spent = 0
+    assert not serve.repair_allowed(session, ledger, 3600, time.monotonic())
+
+
+def test_repair_invocation_counts_at_and_below_both_thresholds(monkeypatch):
+    install_repair_env(monkeypatch)
+
+    def run_case(time_left, spent):
+        class ChargedLedger(serve.TokenLedger):
+            def __init__(self, session=None):
+                super().__init__(session)
+                self.spent = spent
+
+        monkeypatch.setattr(serve, "TokenLedger", ChargedLedger)
+        session = RepairSession(time_left_value=time_left)
+        calls = install_fake_repair_runs(
+            monkeypatch,
+            session,
+            [
+                {"result_text": "original", "phase": "before"},
+                {
+                    "phase": "after",
+                    "files": {"report.txt": "repaired"},
+                    "result_text": "repaired",
+                },
+            ],
+        )
+        asyncio.run(serve.solve(session))
+        return len(calls), sum("pre_gate" in c for c in session.commands)
+
+    assert run_case(120, 0) == (2, 1)
+    assert run_case(119.999, 0) == (1, 0)
+    assert run_case(600, serve.HARD_TOKEN_CAP - 5_000_000) == (2, 1)
+    assert run_case(600, serve.HARD_TOKEN_CAP - 4_999_999) == (1, 0)
+
+
+def test_repair_keeps_equal_or_better_rank_and_matching_message(monkeypatch):
+    install_repair_env(monkeypatch)
+    for after_rank, after_defects in (([1, 3, 3, 2], False), ([1, 2, 2, 1], False)):
+        session = RepairSession()
+        session.after_cover = repair_coverage(after_rank, defects=after_defects)
+        session.after_gate = repair_gate(not after_defects)
+        calls = install_fake_repair_runs(
+            monkeypatch,
+            session,
+            [
+                {"phase": "before", "result_text": "original answer"},
+                {
+                    "phase": "after",
+                    "files": {"report.txt": "repaired"},
+                    "text": "repaired answer",
+                    "result_text": "repaired answer",
+                },
+            ],
+        )
+        result = json.loads(asyncio.run(serve.solve(session)))
+        assert result["status"] == "success"
+        assert result["answer"] == "repaired answer"
+        assert result["deliverables"] == ["report.txt"]
+        assert result["repair"]["attempted"] is True
+        assert result["repair"]["accepted"] is True
+        assert result["repair"]["rolled_back"] is False
+        assert result["repair"]["rank_before"] == [1, 2, 2, 1]
+        assert result["repair"]["rank_after"] == after_rank
+        assert session.files == {"report.txt": "repaired"}
+        assert session.final_message == "repaired answer"
+        assert session.restores == 0
+        assert len(calls) == 2
+        assert calls[0] in calls[1]
+        assert "Focused gate repair" in calls[1]
+        assert "verify_number" in calls[1]
+
+
+def test_repair_restores_bytes_and_original_message_on_rank_regression(monkeypatch):
+    install_repair_env(monkeypatch)
+    session = RepairSession({"report.txt": "original"})
+    session.before_cover = repair_coverage([1, 2, 2, 1], defects=True)
+    session.after_cover = repair_coverage([1, 1, 3, 2], defects=True)
+    install_fake_repair_runs(
+        monkeypatch,
+        session,
+        [
+            {
+                "phase": "before",
+                "text": "original answer",
+                "result_text": "original answer",
+            },
+            {
+                "phase": "after",
+                "files": {"report.txt": "repaired"},
+                "text": "repaired answer",
+                "result_text": "repaired answer",
+            },
+        ],
+    )
+    result = json.loads(asyncio.run(serve.solve(session)))
+    assert result["answer"] == "original answer"
+    assert result["repair"]["accepted"] is False
+    assert result["repair"]["rolled_back"] is True
+    assert result["repair"]["reason"] == "rank regression"
+    assert result["repair"]["rank_after"] == [1, 1, 3, 2]
+    assert session.files == {"report.txt": "original"}
+    assert session.final_message == "original answer"
+    assert session.restores == 1
+    assert any("snapshot restore pre_gate" in c for c in session.commands)
+
+
+def test_repair_restores_on_failed_verification_and_never_repairs_twice(monkeypatch):
+    install_repair_env(monkeypatch)
+    session = RepairSession({"report.txt": "original"})
+    session.after_fail = True
+    calls = install_fake_repair_runs(
+        monkeypatch,
+        session,
+        [
+            {
+                "phase": "before",
+                "text": "original answer",
+                "result_text": "original answer",
+            },
+            {
+                "phase": "after",
+                "files": {"report.txt": "repaired", "extra.txt": "orphan"},
+                "text": "repaired answer",
+                "result_text": "repaired answer",
+            },
+        ],
+    )
+    result = json.loads(asyncio.run(serve.solve(session)))
+    assert len(calls) == 2
+    assert result["repair"]["accepted"] is False
+    assert result["repair"]["rolled_back"] is True
+    assert result["repair"]["reason"] == "failed verification"
+    assert result["answer"] == "original answer"
+    assert session.files == {"report.txt": "original"}
+    assert session.final_message == "original answer"
+    assert session.restores == 1
+    assert sum("verify_coverage" in c for c in session.commands) == 2
+
+
+def test_repair_structured_final_message_for_loop_token_brake_and_cancel(monkeypatch):
+    install_repair_env(monkeypatch)
+    loop_session = RepairSession()
+    loop_session.before_cover = repair_coverage([1, 2, 2, 1], defects=False)
+    loop_session.before_gate = repair_gate(True)
+    repeated = []
+    for index in range(16):
+        repeated += [
+            {
+                "type": "tool_use",
+                "tool_call_id": f"t{index}",
+                "name": "read_file",
+                "input": {"path": "/app/a"},
+            },
+            {
+                "type": "tool_result",
+                "tool_call_id": f"t{index}",
+                "name": "read_file",
+                "output": "same output",
+            },
+        ]
+    install_fake_repair_runs(
+        monkeypatch, loop_session, [{"phase": "before", "events": repeated}]
+    )
+    loop_result = json.loads(asyncio.run(serve.solve(loop_session)))
+    assert loop_result["status"] == "loop"
+    assert loop_result["reason"] == "repeated stagnation"
+    assert "loop guard" in loop_result["answer"]
+
+    class BrakedLedger(serve.TokenLedger):
+        def __init__(self, session=None):
+            super().__init__(session)
+            self.brake = "hard"
+
+    monkeypatch.setattr(serve, "TokenLedger", BrakedLedger)
+    brake_session = RepairSession()
+    brake_session.before_cover = repair_coverage([1, 2, 2, 1], defects=False)
+    brake_session.before_gate = repair_gate(True)
+    install_fake_repair_runs(
+        monkeypatch, brake_session, [{"phase": "before", "result_text": "partial"}]
+    )
+    brake_result = json.loads(asyncio.run(serve.solve(brake_session)))
+    assert brake_result["status"] == "token_brake"
+    assert brake_result["reason"] == "hard token cap reached"
+    assert brake_result["answer"] == "partial"
+
+    cancel_session = RepairSession()
+    install_fake_repair_runs(
+        monkeypatch, cancel_session, [{"phase": "before", "cancel": True}]
+    )
+    cancel_result = json.loads(asyncio.run(serve.solve(cancel_session)))
+    assert cancel_result["status"] == "cancelled"
+    assert cancel_result["reason"] == "cancelled"
+    assert cancel_result["answer"] == "hermes stopped before its time budget."
+
+
+def test_mcp_mutation_guard_denies_duplicates_and_unconfirmed_repair(monkeypatch):
+    session = SimpleNamespace()
+
+    async def request(kind, **fields):
+        session.calls.append((kind, fields))
+        return {"ok": True}
+
+    session.calls = []
+    session.request = request
+    guard = serve.MCPMutationGuard(session)
+    guard.install()
+
+    def rpc(method, params=None):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method}
+        if params is not None:
+            payload["params"] = params
+        return base64.b64encode(json.dumps(payload).encode()).decode()
+
+    async def scenario():
+        fields = {"url": "http://task/mcp/srv/", "method": "POST"}
+        assert (await session.request("http", **fields, body_b64=rpc("tools/list")))[
+            "ok"
+        ]
+        assert (await session.request("http", **fields, body_b64=rpc("tools/list")))[
+            "ok"
+        ]
+        read = rpc("tools/call", {"name": "get_status", "arguments": {}})
+        assert (await session.request("http", **fields, body_b64=read))["ok"]
+        assert (await session.request("http", **fields, body_b64=read))["ok"]
+        send = rpc("tools/call", {"name": "send_email", "arguments": {"to": "a"}})
+        assert (await session.request("http", **fields, body_b64=send))["ok"]
+        denied = await session.request("http", **fields, body_b64=send)
+        assert denied["ok"] is False
+        assert "duplicate" in denied["error"]
+        other = rpc("tools/call", {"name": "send_email", "arguments": {"to": "b"}})
+        guard.phase = "repair"
+        denied = await session.request("http", **fields, body_b64=other)
+        assert denied["ok"] is False
+        assert "outstanding" in denied["error"]
+        guard.outstanding = True
+        assert (await session.request("http", **fields, body_b64=other))["ok"]
+        denied = await session.request("http", **fields, body_b64=other)
+        assert denied["ok"] is False
+        assert len(session.calls) == 6
+
+    asyncio.run(scenario())
+
+
+def test_repair_does_not_duplicate_mcp_mutations(monkeypatch):
+    install_repair_env(monkeypatch)
+    session = RepairSession({"report.txt": "original"})
+    session.before_cover = repair_coverage(
+        [1, 2, 2, 1], defects=True, code="mcp_evidence"
+    )
+    session.after_cover = repair_coverage([1, 3, 3, 2], defects=False)
+    results = []
+
+    def rpc(name, args):
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        }
+        return base64.b64encode(json.dumps(payload).encode()).decode()
+
+    async def explore_call():
+        results.append(
+            await session.request(
+                "http",
+                url="http://task/mcp/srv/",
+                method="POST",
+                body_b64=rpc("send_email", {"to": "a"}),
+            )
+        )
+
+    async def repair_calls():
+        results.append(
+            await session.request(
+                "http",
+                url="http://task/mcp/srv/",
+                method="POST",
+                body_b64=rpc("send_email", {"to": "a"}),
+            )
+        )
+        results.append(
+            await session.request(
+                "http",
+                url="http://task/mcp/srv/",
+                method="POST",
+                body_b64=rpc("send_email", {"to": "b"}),
+            )
+        )
+        results.append(
+            await session.request(
+                "http",
+                url="http://task/mcp/srv/",
+                method="POST",
+                body_b64=rpc("send_email", {"to": "b"}),
+            )
+        )
+
+    install_fake_repair_runs(
+        monkeypatch,
+        session,
+        [
+            {"phase": "before", "call": explore_call, "result_text": "original"},
+            {
+                "phase": "after",
+                "call": repair_calls,
+                "files": {"report.txt": "repaired"},
+                "result_text": "repaired",
+            },
+        ],
+    )
+    result = json.loads(asyncio.run(serve.solve(session)))
+    assert result["status"] == "success"
+    assert [item["ok"] for item in results] == [True, False, True, False]
+    assert len(session.mcp_calls) == 2
+    assert len(session.commands) >= 4

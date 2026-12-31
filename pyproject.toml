@@ -12,4 +12,4 @@ pythonpath = ["."]
 testpaths = ["tests"]
 
 [tool.ruff]
-extend-exclude = ["taskbridge.py", "task_env", "thinking_patch.py", "artifacts", "runs"]
+extend-exclude = ["taskbridge.py", "thinking_patch.py", "artifacts", "runs"]

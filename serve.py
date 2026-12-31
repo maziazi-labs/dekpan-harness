@@ -23,15 +23,19 @@ reached through the local relay.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
+import hashlib
 import hmac
 import http.client
+import itertools
 import json
 import os
 import pathlib
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import sys
@@ -595,7 +599,12 @@ class ModelRelay:
     the session as soon as the attempt completes.
     """
 
-    def __init__(self, session: Any = None, profile: str | None = None):
+    def __init__(
+        self,
+        session: Any = None,
+        profile: str | None = None,
+        guard: LoopGuard | None = None,
+    ):
         self.profile = normalize_profile(profile)
         self.model = os.environ["MODEL_NAME"]
         self.kind = provider_kind(self.model)
@@ -604,6 +613,7 @@ class ModelRelay:
         self.context_length = context_length(self.kind)
         self.max_output_tokens = max_output_tokens(self.kind)
         self.ledger = TokenLedger(session)
+        self.guard = guard
         self.url = ""
         self._server: _ModelServer | None = None
         self._thread: threading.Thread | None = None
@@ -1015,6 +1025,10 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 relay.ledger.settle(estimate, usage)
                 if usage is not None:
                     relay.report(usage)
+                if relay.guard is not None and status == 200:
+                    relay.guard.observe_model_response(
+                        outgoing, wire, body, content_type
+                    )
                 return self._send(status, content_type, body)
             if attempt >= len(RETRY_DELAYS):
                 break
@@ -1112,6 +1126,434 @@ def throttle_task_io(session: Any, limit: int = TASK_IO_LIMIT) -> None:
             return await request(kind, **fields)
 
     session.request = guarded
+
+
+# --- Loop guard: normalization, intervention, reminder and last_valid snapshot ---
+#
+# The controller watches Hermes stream-json events while the agent explores.
+# Repeated tool results are normalized and hashed so volatile timestamps,
+# epochs, durations, PIDs and whitespace cannot hide a loop; only the first and
+# last 8 KiB of the normalized result are hashed. Eight identical results queue
+# one intervention note that task_env appends to the next tool result, leaving
+# every earlier byte untouched. With digest enabled and no register after five
+# tool turns one reminder is queued; writes are never blocked. Deliverable
+# writes debounce file_gate to once per 120 s and a passing gate snapshots
+# last_valid. Repeated stagnation or three pure-text model turns stops Hermes,
+# restores last_valid when a passing snapshot exists and still returns an answer.
+
+INTERVENTION_MARKER = "[HARNESS INTERVENTION]"
+INTERVENTION_NOTE = (
+    "The last 8 tool results are identical after removing volatile fields. "
+    "Stop repeating the same call: inspect the actual state, change approach, "
+    "or finish with your best answer."
+)
+REGISTER_REMINDER_NOTE = (
+    "Reminder: /app/register.json is still missing after 5 tool turns. Write it "
+    "and lock it with the lock-register command from the query; a missing "
+    "register is allowed, but an invalid or unlocked register is not."
+)
+GUARD_NOTES_ENV = "HARNESS_GUARD_NOTES_DIR"
+GUARD_NOTES_DIRNAME = "guard_notes"
+STAGNANT_LIMIT = 8
+REGISTER_REMINDER_TURNS = 5
+PURE_TEXT_LIMIT = 3
+FILE_GATE_DEBOUNCE_SEC = 120
+LAST_VALID_LABEL = "last_valid"
+GUARD_HASH_WINDOW = 8 << 10
+GUARD_SNAPSHOTS_DIR = "/tmp/_ple_snapshots"
+
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+)
+_DURATION_RE = re.compile(
+    r"(?<![\w.])\d+(?:\.\d+)?\s*(?:ms|msecs?|milliseconds?|s|secs?|seconds?)\b",
+    re.IGNORECASE,
+)
+_PID_RE = re.compile(r"\b(pid)[\"']?\s*[:=#]?\s*\d+\b", re.IGNORECASE)
+_EPOCH_RE = re.compile(r"(?<![\d.])\d{10}(?![\d.])")
+_SOLVER_POLL_RE = re.compile(
+    r"(?:^|[;&|(]\s*|\bthen\s+|\bdo\s+)"
+    r"(?:sleep|ps|pgrep|pstree|top|jobs|wait|kill\s+-0)\b",
+    re.IGNORECASE,
+)
+_WRITE_TOOL_NAMES = frozenset(
+    {"write_file", "edit_file", "patch", "apply_patch", "create_file"}
+)
+_TERMINAL_TOOL_NAMES = frozenset({"terminal", "bash", "shell", "exec"})
+_WRITE_COMMAND_RE = re.compile(
+    r"(?:>>?|\btee\b|\bcp\b|\bmv\b|\brm\b|\btouch\b|\bsed\s+-i\b|\bsoffice\b|"
+    r"\bpython3?\b|\bunzip\b)",
+    re.IGNORECASE,
+)
+_guard_note_seq = itertools.count(1)
+
+
+def normalize_tool_result(text: str) -> str:
+    """Removes volatile timestamps, epochs, durations, PIDs and whitespace."""
+    value = text if isinstance(text, str) else ""
+    value = _ISO_TIMESTAMP_RE.sub("<timestamp>", value)
+    value = _DURATION_RE.sub("<duration>", value)
+    value = _PID_RE.sub(r"\1 <pid>", value)
+    value = _EPOCH_RE.sub("<epoch>", value)
+    return " ".join(value.split())
+
+
+def tool_result_digest(text: str) -> str:
+    """Hashes the normalized first and last 8 KiB of one tool result."""
+    data = normalize_tool_result(text).encode("utf-8", "replace")
+    digest = hashlib.sha256()
+    digest.update(data[:GUARD_HASH_WINDOW])
+    digest.update(b"\0")
+    digest.update(data[-GUARD_HASH_WINDOW:])
+    return digest.hexdigest()
+
+
+def is_solver_poll(name: str, arguments: Any) -> bool:
+    """Returns whether a tool call only polls a running solver or process."""
+    del name
+    if not isinstance(arguments, dict):
+        return False
+    command = arguments.get("command")
+    return isinstance(command, str) and bool(_SOLVER_POLL_RE.search(command))
+
+
+def _under_workdir(token: str, workdir: str) -> bool:
+    root = workdir.rstrip("/") or "/"
+    if root == "/":
+        return token.startswith("/")
+    return token == root or token.startswith(root + "/")
+
+
+def is_deliverable_write(name: str, arguments: Any, workdir: str) -> bool:
+    """Returns whether a tool call writes a path under the task workdir."""
+    if not isinstance(arguments, dict):
+        return False
+    tool = str(name or "").lower()
+    if tool in _WRITE_TOOL_NAMES:
+        for key in ("path", "file_path", "file", "target"):
+            value = arguments.get(key)
+            if isinstance(value, str) and _under_workdir(value, workdir):
+                return True
+        return False
+    command = arguments.get("command")
+    if tool in _TERMINAL_TOOL_NAMES and isinstance(command, str):
+        if not _WRITE_COMMAND_RE.search(command):
+            return False
+        tokens = re.findall(r"[^\s'\"`;|&<>()]+", command)
+        return any(_under_workdir(token, workdir) for token in tokens)
+    return False
+
+
+def queue_guard_note(notes_dir: str | os.PathLike[str], note: str) -> pathlib.Path:
+    """Atomically queues one note for task_env to append to the next tool result."""
+    directory = pathlib.Path(notes_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    name = f"{next(_guard_note_seq):08d}-{secrets.token_hex(4)}.json"
+    temp = directory / f".{name}.tmp"
+    target = directory / name
+    temp.write_text(json.dumps({"note": note}), encoding="utf-8")
+    os.replace(temp, target)
+    return target
+
+
+def _exec_output(result: Any) -> str:
+    if not isinstance(result, dict):
+        return ""
+    value = result.get("output", result.get("stdout", ""))
+    return value if isinstance(value, str) else ""
+
+
+def _last_json_object(text: Any) -> dict[str, Any] | None:
+    if not isinstance(text, str):
+        return None
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        with contextlib.suppress(ValueError):
+            value = json.loads(line)
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def _payload_has_tool_calls(payload: Any, wire: str) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if wire == "anthropic":
+        block = payload.get("content_block")
+        if (
+            payload.get("type") == "content_block_start"
+            and isinstance(block, dict)
+            and block.get("type") == "tool_use"
+        ):
+            return True
+        delta = payload.get("delta")
+        if isinstance(delta, dict) and delta.get("type") == "tool_use":
+            return True
+        for holder in (payload, payload.get("message")):
+            if not isinstance(holder, dict):
+                continue
+            content = holder.get("content")
+            if isinstance(content, list) and any(
+                isinstance(item, dict) and item.get("type") == "tool_use"
+                for item in content
+            ):
+                return True
+        return False
+    choices = payload.get("choices")
+    for choice in choices if isinstance(choices, list) else []:
+        if not isinstance(choice, dict):
+            continue
+        for key in ("delta", "message"):
+            part = choice.get(key)
+            if isinstance(part, dict) and (
+                part.get("tool_calls") or part.get("function_call")
+            ):
+                return True
+    return False
+
+
+def _has_tool_calls(body: bytes, content_type: str, wire: str) -> bool:
+    if "text/event-stream" not in content_type.lower():
+        try:
+            return _payload_has_tool_calls(json.loads(body), wire)
+        except ValueError:
+            return False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(b"data:"):
+            continue
+        data = stripped[5:].strip()
+        if data == b"[DONE]":
+            continue
+        try:
+            event = json.loads(data)
+        except ValueError:
+            continue
+        if _payload_has_tool_calls(event, wire):
+            return True
+    return False
+
+
+class LoopGuard:
+    """Detects repeated results and stops a loop with one in-band intervention."""
+
+    def __init__(
+        self,
+        session: Any,
+        notes_dir: str | os.PathLike[str],
+        *,
+        workdir: str | None = None,
+    ):
+        self.session = session
+        self.notes_dir = pathlib.Path(notes_dir)
+        self.notes_dir.mkdir(parents=True, exist_ok=True)
+        self.workdir = workdir or getattr(session, "workdir", None) or "/app"
+        self.stop_event = asyncio.Event()
+        self.terminated = False
+        self.reason = ""
+        self.last_valid = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        with contextlib.suppress(RuntimeError):
+            self._loop = asyncio.get_running_loop()
+        self._tools: dict[str, dict[str, Any]] = {}
+        self._last_digest: str | None = None
+        self._stagnant = 0
+        self._intervened = False
+        self._tool_turns = 0
+        self._register_checked = False
+        self._register_reminded = False
+        self._pure_text = 0
+        self._last_gate_at: float | None = None
+
+    def queue_intervention(self) -> None:
+        queue_guard_note(self.notes_dir, f"{INTERVENTION_NOTE}\n{INTERVENTION_MARKER}")
+        self._intervened = True
+
+    def terminate(self, reason: str) -> None:
+        """Stops Hermes once; callable from the model relay thread too."""
+        if self.terminated:
+            return
+        self.terminated = True
+        self.reason = reason
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self.stop_event.set)
+        else:
+            self.stop_event.set()
+
+    def observe_model_response(
+        self,
+        outgoing: Any,
+        wire: str,
+        body: bytes,
+        content_type: str,
+    ) -> bool | None:
+        """Counts main model responses that contain no tool call."""
+        if not isinstance(outgoing, dict) or not outgoing.get("tools"):
+            return None
+        if _has_tool_calls(body, content_type, wire):
+            self._pure_text = 0
+            return True
+        self._pure_text += 1
+        if self._pure_text >= PURE_TEXT_LIMIT:
+            self.terminate("three pure-text turns")
+        return False
+
+    async def on_event(self, event: Any) -> None:
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        if kind == "tool_use":
+            key = event.get("tool_call_id") or event.get("name")
+            if isinstance(key, str) and key:
+                self._tools[key] = event
+                if len(self._tools) > 256:
+                    self._tools.pop(next(iter(self._tools)))
+        elif kind == "tool_result":
+            await self._on_tool_result(event)
+
+    async def _on_tool_result(self, event: dict[str, Any]) -> None:
+        if self.terminated:
+            return
+        name = str(event.get("name") or "")
+        key = event.get("tool_call_id") or name
+        started = self._tools.pop(key, None) or {}
+        arguments = started.get("input") if isinstance(started, dict) else None
+        output = event.get("output")
+        output = output if isinstance(output, str) else ""
+        self._tool_turns += 1
+        await self._maybe_remind_register()
+        if not is_solver_poll(name, arguments):
+            digest = tool_result_digest(output)
+            if digest == self._last_digest:
+                self._stagnant += 1
+            else:
+                self._last_digest = digest
+                self._stagnant = 1
+            if self._stagnant >= 2 * STAGNANT_LIMIT:
+                self.terminate("repeated stagnation")
+                return
+            if self._stagnant >= STAGNANT_LIMIT and not self._intervened:
+                self.queue_intervention()
+                await self._log("loop guard: queued one intervention")
+        if not event.get("is_error") and is_deliverable_write(
+            name, arguments, self.workdir
+        ):
+            await self._maybe_gate()
+
+    async def _maybe_remind_register(self) -> None:
+        if self._register_checked or self._tool_turns < REGISTER_REMINDER_TURNS:
+            return
+        if not harness.digest_enabled():
+            return
+        self._register_checked = True
+        if await self._register_present():
+            return
+        self._register_reminded = True
+        queue_guard_note(self.notes_dir, REGISTER_REMINDER_NOTE)
+        await self._log("loop guard: queued one register reminder")
+
+    async def _register_present(self) -> bool:
+        app_register = f"{self.workdir.rstrip('/')}/register.json"
+        backup = f"{harness.TOOLS_DIR}/register.json"
+        command = (
+            f"test -f {shlex.quote(app_register)} || test -f {shlex.quote(backup)}"
+        )
+        try:
+            result = await self.session.exec(command, timeout_sec=30)
+        except Exception:  # noqa: BLE001 - an unknown register is not reminded
+            return True
+        if not isinstance(result, dict) or result.get("ok") is False:
+            return True
+        return result.get("exit_code", 1) == 0
+
+    def _gate_command(self) -> str:
+        instruction = getattr(self.session, "instruction", "") or ""
+        payload = base64.b64encode(instruction.encode("utf-8")).decode("ascii")
+        instruction_path = f"{harness.WORK_DIR}/instruction.md"
+        return (
+            f"mkdir -p {shlex.quote(harness.WORK_DIR)} && "
+            f"printf %s {shlex.quote(payload)} | base64 -d > "
+            f"{shlex.quote(instruction_path)} && "
+            f"python3 {shlex.quote(harness.HELPER_PATH)} file_gate "
+            f"--instruction-file {shlex.quote(instruction_path)} "
+            f"--source {shlex.quote(self.workdir)} "
+            f"--tools-dir {shlex.quote(harness.TOOLS_DIR)}"
+        )
+
+    def _snapshot_command(self) -> str:
+        return (
+            f"python3 {shlex.quote(harness.HELPER_PATH)} snapshot save "
+            f"{LAST_VALID_LABEL} --source {shlex.quote(self.workdir)} "
+            f"--tools-dir {shlex.quote(harness.TOOLS_DIR)} "
+            f"--snapshots-dir {GUARD_SNAPSHOTS_DIR}"
+        )
+
+    async def _exec(self, command: str, timeout_sec: int) -> dict[str, Any] | None:
+        try:
+            result = await self.session.exec(command, timeout_sec=timeout_sec)
+        except Exception:  # noqa: BLE001 - a failed gate degrades to no snapshot
+            return None
+        if not isinstance(result, dict) or result.get("ok") is False:
+            return None
+        if result.get("timed_out"):
+            return None
+        return result
+
+    async def _maybe_gate(self) -> None:
+        now = time.monotonic()
+        if (
+            self._last_gate_at is not None
+            and now - self._last_gate_at < FILE_GATE_DEBOUNCE_SEC
+        ):
+            return
+        self._last_gate_at = now
+        result = await self._exec(self._gate_command(), 60)
+        view = _last_json_object(_exec_output(result))
+        if (
+            result is None
+            or result.get("exit_code") not in (0, None)
+            or not isinstance(view, dict)
+            or view.get("pass") is not True
+        ):
+            return
+        saved = await self._exec(self._snapshot_command(), 120)
+        snapshot = _last_json_object(_exec_output(saved))
+        if (
+            saved is not None
+            and saved.get("exit_code") in (0, None)
+            and isinstance(snapshot, dict)
+            and snapshot.get("label") == LAST_VALID_LABEL
+        ):
+            self.last_valid = True
+            await self._log("loop guard: saved the last_valid snapshot")
+
+    async def restore(self) -> bool:
+        """Restores last_valid when a passing gate saved one."""
+        if not self.last_valid:
+            return False
+        command = (
+            f"python3 {shlex.quote(harness.HELPER_PATH)} snapshot restore "
+            f"{LAST_VALID_LABEL} --source {shlex.quote(self.workdir)} "
+            f"--tools-dir {shlex.quote(harness.TOOLS_DIR)} "
+            f"--snapshots-dir {GUARD_SNAPSHOTS_DIR}"
+        )
+        result = await self._exec(command, 120)
+        view = _last_json_object(_exec_output(result))
+        restored = bool(
+            result is not None
+            and result.get("exit_code") in (0, None)
+            and isinstance(view, dict)
+            and view.get("verified") is True
+        )
+        if restored:
+            await self._log("loop guard: restored the last_valid snapshot")
+        return restored
+
+    async def _log(self, text: str) -> None:
+        with contextlib.suppress(Exception):
+            await self.session.log(text)
 
 
 def model_provider(
@@ -1246,6 +1688,7 @@ class Events:
 
     def __init__(self, session: taskbridge.Session):
         self.session, self.result, self.tail = session, {}, []
+        self.guard: LoopGuard | None = None
 
     async def on_line(self, line: bytes) -> None:
         """Processes one line of stream-json output from Hermes.
@@ -1267,6 +1710,9 @@ class Events:
             self.session.final_message = (
                 "".join(self.tail).strip() or self.session.final_message
             )
+        if self.guard is not None and kind is not None:
+            with contextlib.suppress(Exception):
+                await self.guard.on_event(event)
 
     @property
     def answer(self) -> str:
@@ -1291,6 +1737,7 @@ async def _cleanup_process(
     pumps: list[asyncio.Task[Any]],
     wait_task: asyncio.Task[Any],
     cancel_task: asyncio.Task[Any] | None,
+    stop_task: asyncio.Task[Any] | None = None,
 ) -> None:
     """Stops Hermes's process group and drains its pipes."""
     try:
@@ -1302,11 +1749,14 @@ async def _cleanup_process(
             os.killpg(proc.pid, signal.SIGKILL)
         await proc.wait()
     finally:
-        if cancel_task is not None and not cancel_task.done():
-            cancel_task.cancel()
+        for task in (cancel_task, stop_task):
+            if task is not None and not task.done():
+                task.cancel()
         tasks = [wait_task, *pumps]
         if cancel_task is not None:
             tasks.append(cancel_task)
+        if stop_task is not None:
+            tasks.append(stop_task)
         for task in tasks:
             if task.done():
                 continue
@@ -1323,6 +1773,7 @@ async def _run_hermes(
     on_line: Any,
     deadline: float | None,
     log_prefix: str = "hermes: ",
+    stop_event: asyncio.Event | None = None,
 ) -> taskbridge.Finished:
     """Runs Hermes in its own process group until exit, deadline or cancel.
 
@@ -1382,12 +1833,17 @@ async def _run_hermes(
         if isinstance(cancelled_event, asyncio.Event)
         else None
     )
+    stop_task = (
+        asyncio.create_task(stop_event.wait()) if stop_event is not None else None
+    )
     failure: BaseException | None = None
     stopped = False
     try:
         waiting: set[asyncio.Task[Any]] = {wait_task, *pumps}
         if cancel_task is not None:
             waiting.add(cancel_task)
+        if stop_task is not None:
+            waiting.add(stop_task)
         while True:
             timeout = (
                 None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -1406,6 +1862,15 @@ async def _run_hermes(
                 break
             if cancel_task is not None and cancel_task in done:
                 raise taskbridge.Cancelled()
+            if stop_task is not None and stop_task in done:
+                stopped = True
+                print(
+                    f"{log_prefix}stopped by the loop guard",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                await session.log(f"{log_prefix}stopped by the loop guard")
+                break
             if wait_task in done:
                 break
             for task in done & pump_set:
@@ -1418,7 +1883,9 @@ async def _run_hermes(
     except (taskbridge.Cancelled, asyncio.CancelledError) as exc:
         failure = exc
     finally:
-        await _shielded(_cleanup_process(proc, pumps, wait_task, cancel_task))
+        await _shielded(
+            _cleanup_process(proc, pumps, wait_task, cancel_task, stop_task)
+        )
     for pump in pumps:
         if pump.done() and not pump.cancelled():
             exc = pump.exception()
@@ -1450,6 +1917,7 @@ async def solve(session: taskbridge.Session) -> str:
     events = Events(session)
     done = taskbridge.Finished(-1, "")
     cancelled = False
+    guard: LoopGuard | None = None
     try:
         with tempfile.TemporaryDirectory(
             prefix="hermes-", ignore_cleanup_errors=True
@@ -1461,6 +1929,8 @@ async def solve(session: taskbridge.Session) -> str:
             # directory's path turns this off.
             (home / "cache").mkdir()
             (home / "cache" / "terminal-output").touch()
+            guard = LoopGuard(session, home / GUARD_NOTES_DIRNAME)
+            events.guard = guard
             query = home / "task.md"
             query.write_text(
                 await harness.prepare_query(
@@ -1470,7 +1940,7 @@ async def solve(session: taskbridge.Session) -> str:
                     digest_seconds=budget.digest,
                 )
             )
-            with ModelRelay(session, profile) as model_relay:
+            with ModelRelay(session, profile, guard=guard) as model_relay:
                 provider, model, model_env = model_provider(model_relay)
                 async with taskbridge.Relay(session) as relay:
                     # written as JSON, which is valid YAML, so serve.py does not need PyYAML
@@ -1495,6 +1965,7 @@ async def solve(session: taskbridge.Session) -> str:
                         TERMINAL_CWD=session.workdir,
                         TASK_WORKDIR=session.workdir,
                         TASKBRIDGE_DIR=str(HERE),
+                        HARNESS_GUARD_NOTES_DIR=str(guard.notes_dir),
                         NO_COLOR="1",
                         TERM="dumb",
                     )
@@ -1525,9 +1996,13 @@ async def solve(session: taskbridge.Session) -> str:
                         on_line=events.on_line,
                         deadline=budget.deadline,
                         log_prefix="hermes: ",
+                        stop_event=guard.stop_event,
                     )
     except (taskbridge.Cancelled, asyncio.CancelledError):
         cancelled = True
+    if guard is not None and guard.terminated and not cancelled:
+        with contextlib.suppress(Exception):
+            await guard.restore()
     tokens = events.result.get("tokens")
     # attempts the relay already reported are charged once, never again here
     if isinstance(tokens, dict) and tokens and not model_relay.ledger.reported:
@@ -1541,17 +2016,15 @@ async def solve(session: taskbridge.Session) -> str:
                 output_tokens=n.get("output", 0),
                 input_tokens=n.get("input", 0) + read + n.get("cache_write", 0),
             )
+    answer = events.answer or session.final_message
     if cancelled:
+        return answer or "hermes stopped before its time budget."
+    if guard is not None and guard.terminated:
         return (
-            events.answer
-            or session.final_message
-            or "hermes stopped before its time budget."
+            answer
+            or f"hermes stopped by the loop guard ({guard.reason}) without a final answer."
         )
-    return (
-        events.answer
-        or session.final_message
-        or f"hermes exited with code {done.code} without a final answer."
-    )
+    return answer or f"hermes exited with code {done.code} without a final answer."
 
 
 if __name__ == "__main__":

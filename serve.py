@@ -1025,7 +1025,7 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 relay.ledger.settle(estimate, usage)
                 if usage is not None:
                     relay.report(usage)
-                if relay.guard is not None:
+                if relay.guard is not None and status == 200:
                     relay.guard.observe_model_response(
                         outgoing, wire, body, content_type
                     )
@@ -1172,7 +1172,8 @@ _DURATION_RE = re.compile(
 _PID_RE = re.compile(r"\b(pid)[\"']?\s*[:=#]?\s*\d+\b", re.IGNORECASE)
 _EPOCH_RE = re.compile(r"(?<![\d.])\d{10}(?![\d.])")
 _SOLVER_POLL_RE = re.compile(
-    r"\b(?:sleep|ps|pgrep|pstree|top|jobs|wait)\b|\bkill\s+-0\b|\bsolver\b",
+    r"(?:^|[;&|(]\s*|\bthen\s+|\bdo\s+)"
+    r"(?:sleep|ps|pgrep|pstree|top|jobs|wait|kill\s+-0)\b",
     re.IGNORECASE,
 )
 _WRITE_TOOL_NAMES = frozenset(

@@ -8,6 +8,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -1455,3 +1457,122 @@ def test_three_pure_text_responses_terminate_hermes_with_one_done(
     assert "three pure-text turns" in done_frames[0]["final_message"]
     assert term_file.read_text().strip() == "1"
     assert wait_gone([int(pid_file.read_text())])
+
+
+def test_repeated_solver_script_reads_count_as_loop_not_polling(tmp_path, monkeypatch):
+    monkeypatch.setattr(serve, "time", FakeClock(1000.0))
+    monkeypatch.delenv("ENABLE_DIGEST_REGISTER", raising=False)
+    session = GuardSession()
+    notes_dir = tmp_path / "notes"
+    guard = serve.LoopGuard(session, notes_dir)
+
+    async def scenario():
+        for index in range(16):
+            await guard.on_event(
+                guard_tool_use(
+                    f"s{index}", "terminal", {"command": "cat /app/solver.py"}
+                )
+            )
+            await guard.on_event(
+                guard_tool_result(
+                    f"s{index}",
+                    "terminal",
+                    f"print('solver') pid {100 + index} 0.{100 + index}s",
+                )
+            )
+
+    asyncio.run(scenario())
+    notes = guard_notes(notes_dir)
+    assert len(notes) == 1
+    assert guard_note_text(notes[0]).endswith("[HARNESS INTERVENTION]")
+    assert guard.terminated
+    assert guard.reason == "repeated stagnation"
+
+
+def test_non_200_model_responses_do_not_count_as_pure_text_turns(tmp_path, monkeypatch):
+    monkeypatch.delenv("ENABLE_DIGEST_REGISTER", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
+    monkeypatch.setenv("MODEL_API_KEY", "fake-key")
+
+    class StatusUpstream(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            self.rfile.read(length)
+            status = self.server.status
+            payload = (
+                {"error": {"message": "rejected"}}
+                if status != 200
+                else {"choices": [{"message": {"content": "thinking"}}]}
+            )
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), StatusUpstream)
+    upstream.status = 401
+    thread = threading.Thread(
+        target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    monkeypatch.setenv("MODEL_BASE_URL", f"http://127.0.0.1:{upstream.server_port}/v1")
+
+    async def scenario():
+        guard = serve.LoopGuard(GuardSession(), tmp_path / "notes")
+        with serve.ModelRelay(None, "MEMO", guard=guard) as relay:
+            payload = json.dumps(
+                {
+                    "model": "gemini-4-neon",
+                    "messages": [{"role": "user", "content": "go"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {"name": "read_file", "parameters": {}},
+                        }
+                    ],
+                }
+            ).encode()
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {relay.token}",
+            }
+
+            def send():
+                request = urllib.request.Request(
+                    relay.url + "/v1/chat/completions",
+                    data=payload,
+                    headers=headers,
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        return response.status
+                except urllib.error.HTTPError as exc:
+                    exc.read()
+                    return exc.code
+
+            for _ in range(3):
+                assert await asyncio.to_thread(send) == 401
+            assert not guard.terminated
+            upstream.status = 200
+            for _ in range(2):
+                assert await asyncio.to_thread(send) == 200
+            await asyncio.sleep(0)
+            assert not guard.terminated
+            assert await asyncio.to_thread(send) == 200
+            await asyncio.sleep(0)
+        return guard
+
+    try:
+        guard = asyncio.run(scenario())
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        thread.join(timeout=5)
+    assert guard.terminated
+    assert guard.reason == "three pure-text turns"

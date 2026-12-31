@@ -1567,6 +1567,7 @@ class MCPMutationGuard:
         self.phase = "exploration"
         self.outstanding = False
         self.executed: set[str] = set()
+        self.repair_mutations = 0
         self.denied: list[str] = []
         self._installed = False
 
@@ -1591,12 +1592,18 @@ class MCPMutationGuard:
         fingerprints = _mcp_fingerprints(fields)
         if any(fingerprint in self.executed for fingerprint in fingerprints):
             return "harness: duplicate non-idempotent MCP mutation denied"
-        if self.phase == "repair" and not self.outstanding and fingerprints:
+        if (
+            self.phase == "repair"
+            and fingerprints
+            and (not self.outstanding or self.repair_mutations)
+        ):
             return (
                 "harness: non-idempotent MCP mutation denied without a "
                 "confirmed outstanding action"
             )
         self.executed.update(fingerprints)
+        if self.phase == "repair" and fingerprints:
+            self.repair_mutations += 1
         return None
 
 
@@ -2300,6 +2307,11 @@ async def solve(session: taskbridge.Session) -> str:
                         "exploration", query_text, budget.deadline, "hermes: "
                     )
                     final_done, final_events, final_guard = done, events, guard
+                    # restore the exploration last_valid state before pre_gate so
+                    # rollback lands on the final exploration state, not earlier bytes
+                    if guard.terminated and not cancelled:
+                        with contextlib.suppress(Exception):
+                            await guard.restore()
                     original_message = events.answer or session.final_message
                     if repair_allowed(session, model_relay.ledger, total, started):
                         saved = await _exec_view(
@@ -2333,7 +2345,10 @@ async def solve(session: taskbridge.Session) -> str:
                                 repair_info["attempted"] = True
                                 model_relay.ledger.exploration = False
                                 mcp_guard.phase = "repair"
-                                mcp_guard.outstanding = _has_outstanding_mcp(defects)
+                                mcp_guard.outstanding = (
+                                    _has_outstanding_mcp(defects)
+                                    and not mcp_guard.executed
+                                )
                                 repair_query = harness.build_repair_query(
                                     query_text, cover
                                 )
@@ -2364,7 +2379,8 @@ async def solve(session: taskbridge.Session) -> str:
                                 final_events = events_after
                                 final_guard = guard_after
                                 repair_message = (
-                                    events_after.answer or session.final_message
+                                    events_after.answer
+                                    or "".join(events_after.tail).strip()
                                 )
                                 if guard_after.terminated and not cancelled:
                                     with contextlib.suppress(Exception):
@@ -2410,11 +2426,20 @@ async def solve(session: taskbridge.Session) -> str:
                                     events = events_after
                                     if repair_message:
                                         session.final_message = repair_message
+                                    else:
+                                        repair_message = (
+                                            "gate repair accepted with deliverables: "
+                                            + ", ".join(deliverables)
+                                            if deliverables
+                                            else "gate repair accepted"
+                                        )
+                                        session.final_message = repair_message
+                                        repair_info["reason"] = (
+                                            "rank preserved; final message "
+                                            "derived from deliverables"
+                                        )
     except (taskbridge.Cancelled, asyncio.CancelledError):
         cancelled = True
-    if guard is not None and guard.terminated and not cancelled:
-        with contextlib.suppress(Exception):
-            await guard.restore()
     tokens = final_events.result.get("tokens")
     # attempts the relay already reported are charged once, never again here
     if (

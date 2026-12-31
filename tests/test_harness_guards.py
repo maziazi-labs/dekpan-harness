@@ -1599,6 +1599,8 @@ class RepairSession:
         self.after_gate = repair_gate(True)
         self.after_fail = False
         self.restores = 0
+        self.last_valid_files = None
+        self.last_valid_restores = 0
         self.mcp_calls = []
         self.log = AsyncMock()
         self.usage = AsyncMock()
@@ -1624,7 +1626,11 @@ class RepairSession:
         if "snapshot save last_valid" in command:
             return {"exit_code": 0, "output": json.dumps({"label": "last_valid"})}
         if "snapshot restore last_valid" in command:
-            return {"exit_code": 1, "output": ""}
+            if self.last_valid_files is None:
+                return {"exit_code": 1, "output": ""}
+            self.files = dict(self.last_valid_files)
+            self.last_valid_restores += 1
+            return {"exit_code": 0, "output": json.dumps({"verified": True})}
         if " file_gate " in command:
             view = self.after_gate if self.phase == "after" else self.before_gate
             if self.after_fail and self.phase == "after":
@@ -2053,6 +2059,194 @@ def test_repair_does_not_duplicate_mcp_mutations(monkeypatch):
     )
     result = json.loads(asyncio.run(serve.solve(session)))
     assert result["status"] == "success"
-    assert [item["ok"] for item in results] == [True, False, True, False]
-    assert len(session.mcp_calls) == 2
+    assert [item["ok"] for item in results] == [True, False, False, False]
+    assert len(session.mcp_calls) == 1
     assert len(session.commands) >= 4
+
+
+def test_repair_restores_exploration_last_valid_before_pre_gate(monkeypatch):
+    install_repair_env(monkeypatch)
+    for accepted, after_rank in ((True, [1, 3, 3, 2]), (False, [1, 1, 3, 2])):
+        session = RepairSession({"report.txt": "dirty_exploration"})
+        session.last_valid_files = {"report.txt": "last_valid_state"}
+        session.before_gate = repair_gate(True)
+        session.before_cover = repair_coverage([1, 2, 2, 1], defects=True)
+        session.after_cover = repair_coverage(after_rank, defects=True)
+        repeated = []
+        for index in range(16):
+            repeated += [
+                {
+                    "type": "tool_use",
+                    "tool_call_id": f"s{index}",
+                    "name": "terminal",
+                    "input": {"command": "echo ok > /app/report.txt"},
+                },
+                {
+                    "type": "tool_result",
+                    "tool_call_id": f"s{index}",
+                    "name": "terminal",
+                    "output": "same output",
+                },
+            ]
+        install_fake_repair_runs(
+            monkeypatch,
+            session,
+            [
+                {
+                    "phase": "before",
+                    "events": repeated,
+                    "text": "original answer",
+                    "result_text": "original answer",
+                },
+                {
+                    "phase": "after",
+                    "files": {"report.txt": "repaired"},
+                    "result_text": "repaired answer",
+                },
+            ],
+        )
+        result = json.loads(asyncio.run(serve.solve(session)))
+        assert session.last_valid_restores == 1
+        saved_at = [
+            i for i, c in enumerate(session.commands) if "snapshot save pre_gate" in c
+        ]
+        restored_at = [
+            i
+            for i, c in enumerate(session.commands)
+            if "snapshot restore last_valid" in c
+        ]
+        assert len(saved_at) == 1 and len(restored_at) == 1
+        assert restored_at[0] < saved_at[0]
+        assert result["repair"]["accepted"] is accepted
+        if accepted:
+            assert session.files == {"report.txt": "repaired"}
+            assert result["answer"] == "repaired answer"
+            assert session.restores == 0
+        else:
+            assert session.files == {"report.txt": "last_valid_state"}
+            assert result["answer"] == "original answer"
+            assert session.restores == 1
+
+
+def test_repair_denies_variant_mcp_mutation_after_exploration(monkeypatch):
+    install_repair_env(monkeypatch)
+    session = RepairSession({"report.txt": "original"})
+    session.before_cover = repair_coverage(
+        [1, 2, 2, 1], defects=True, code="mcp_evidence"
+    )
+    session.after_cover = repair_coverage([1, 3, 3, 2], defects=False)
+    results = []
+
+    def rpc(args):
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "send_email", "arguments": args},
+        }
+        return base64.b64encode(json.dumps(payload).encode()).decode()
+
+    async def explore_call():
+        results.append(
+            await session.request(
+                "http",
+                url="http://task/mcp/srv/",
+                method="POST",
+                body_b64=rpc({"to": "a", "subject": "x"}),
+            )
+        )
+
+    async def repair_call():
+        for args in (
+            {"to": "a", "subject": "x "},
+            {"to": "b", "subject": "y"},
+        ):
+            results.append(
+                await session.request(
+                    "http",
+                    url="http://task/mcp/srv/",
+                    method="POST",
+                    body_b64=rpc(args),
+                )
+            )
+
+    install_fake_repair_runs(
+        monkeypatch,
+        session,
+        [
+            {"phase": "before", "call": explore_call, "result_text": "original"},
+            {
+                "phase": "after",
+                "call": repair_call,
+                "files": {"report.txt": "repaired"},
+                "result_text": "repaired",
+            },
+        ],
+    )
+    result = json.loads(asyncio.run(serve.solve(session)))
+    assert result["status"] == "success"
+    assert [item["ok"] for item in results] == [True, False, False]
+    assert len(session.mcp_calls) == 1
+
+
+def test_repair_allows_only_one_confirmed_outstanding_mcp_action(monkeypatch):
+    session = SimpleNamespace()
+
+    async def request(kind, **fields):
+        session.calls.append(fields)
+        return {"ok": True}
+
+    session.calls = []
+    session.request = request
+    guard = serve.MCPMutationGuard(session)
+    guard.install()
+    guard.phase = "repair"
+    guard.outstanding = True
+
+    def rpc(name, args):
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        }
+        return base64.b64encode(json.dumps(payload).encode()).decode()
+
+    async def scenario():
+        fields = {"url": "http://task/mcp/srv/", "method": "POST"}
+        first = await session.request(
+            "http", **fields, body_b64=rpc("send_email", {"to": "a"})
+        )
+        second = await session.request(
+            "http", **fields, body_b64=rpc("send_email", {"to": "b"})
+        )
+        duplicate = await session.request(
+            "http", **fields, body_b64=rpc("send_email", {"to": "a"})
+        )
+        return first["ok"], second["ok"], duplicate["ok"], len(session.calls)
+
+    assert asyncio.run(scenario()) == (True, False, False, 1)
+
+
+def test_repair_synthesizes_message_when_repair_emits_no_text(monkeypatch):
+    install_repair_env(monkeypatch)
+    session = RepairSession({"report.txt": "original"})
+    session.after_cover = repair_coverage([1, 3, 3, 2], defects=False)
+    install_fake_repair_runs(
+        monkeypatch,
+        session,
+        [
+            {
+                "phase": "before",
+                "text": "original answer",
+                "result_text": "original answer",
+            },
+            {"phase": "after", "files": {"report.txt": "repaired"}},
+        ],
+    )
+    result = json.loads(asyncio.run(serve.solve(session)))
+    assert result["repair"]["accepted"] is True
+    assert "derived from deliverables" in result["repair"]["reason"]
+    assert result["answer"] == "gate repair accepted with deliverables: report.txt"
+    assert session.final_message == result["answer"]
+    assert session.files == {"report.txt": "repaired"}

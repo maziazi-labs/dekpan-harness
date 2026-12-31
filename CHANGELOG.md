@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0](https://github.com/maziazi-labs/dekpan-harness/compare/v0.2.0...v0.3.0) (2026-12-31)
+
+
+### Features
+
+* **dataplane:** add opt-in bounded PDF page rendering ([#37](https://github.com/maziazi-labs/dekpan-harness/issues/37)) ([c784556](https://github.com/maziazi-labs/dekpan-harness/commit/c7845568c8738df05f4e44278c4743c59172a3b3))
+* **dataplane:** add standalone bounded digest helper ([#34](https://github.com/maziazi-labs/dekpan-harness/issues/34)) ([20313a2](https://github.com/maziazi-labs/dekpan-harness/commit/20313a2aaf19bb2289e41f21b5937571293c20f8))
+* **dataplane:** gate missing, unchanged and invalid deliverables ([#40](https://github.com/maziazi-labs/dekpan-harness/issues/40)) ([4211d3a](https://github.com/maziazi-labs/dekpan-harness/commit/4211d3add8d211e75f502839d3fad2e24a42397b))
+* **dataplane:** index authority conflicts and add bounded lookup ([#36](https://github.com/maziazi-labs/dekpan-harness/issues/36)) ([8b2cd9b](https://github.com/maziazi-labs/dekpan-harness/commit/8b2cd9b5da4aed787df6dcedcdfd23fdb8ef11fa))
+* **dataplane:** rank verified coverage defects with SI scaling ([#41](https://github.com/maziazi-labs/dekpan-harness/issues/41)) ([8b5f03d](https://github.com/maziazi-labs/dekpan-harness/commit/8b5f03dc2c75a806bd7341f79ccf87aacb1659e0))
+* **dataplane:** save and restore verified delta snapshots ([#38](https://github.com/maziazi-labs/dekpan-harness/issues/38)) ([4320521](https://github.com/maziazi-labs/dekpan-harness/commit/43205218d1308ba0d4698d616f3711a9ac117e71))
+* **dataplane:** validate and lock the evidence register ([#39](https://github.com/maziazi-labs/dekpan-harness/issues/39)) ([6facb0f](https://github.com/maziazi-labs/dekpan-harness/commit/6facb0f36cb51c18a96c883c1590768e24b1b738))
+
 ## [0.2.0](https://github.com/maziazi-labs/dekpan-harness/compare/v0.1.0...v0.2.0) (2026-12-30)
 
 

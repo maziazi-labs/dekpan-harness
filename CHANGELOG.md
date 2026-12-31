@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.0](https://github.com/maziazi-labs/dekpan-harness/compare/v0.3.0...v0.4.0) (2026-12-31)
+
+
+### Features
+
+* **harness:** capture pre-gate snapshots and reconstruct A1/A2 artifacts ([#46](https://github.com/maziazi-labs/dekpan-harness/issues/46)) ([6c3e0cf](https://github.com/maziazi-labs/dekpan-harness/commit/6c3e0cf53239ace42f5780a644dd14c24fbfca56))
+* **harness:** classify instructions and assemble the A1 query ([#42](https://github.com/maziazi-labs/dekpan-harness/issues/42)) ([98479fa](https://github.com/maziazi-labs/dekpan-harness/commit/98479fad8b7b1de6240dd88f2021379a08c78ca1))
+* **harness:** detect loops and keep a valid snapshot during exploration ([#44](https://github.com/maziazi-labs/dekpan-harness/issues/44)) ([d0336f4](https://github.com/maziazi-labs/dekpan-harness/commit/d0336f44e44d7b6ba5afbc34ac055a8bfee79e90))
+* **harness:** run one bounded gate repair with rollback ([#45](https://github.com/maziazi-labs/dekpan-harness/issues/45)) ([c54fc9d](https://github.com/maziazi-labs/dekpan-harness/commit/c54fc9da8ef850687d68be72096c54f3e18393f3))
+
 ## [0.3.0](https://github.com/maziazi-labs/dekpan-harness/compare/v0.2.0...v0.3.0) (2026-12-31)
 
 

@@ -2107,3 +2107,367 @@ def test_instruction_targets_or_actions_across_repeated_paths():
     )
 
     assert set(dataplane._instruction_targets(text)) == {"data.xlsx", "report.xlsx"}
+
+
+def run_verify_coverage(instruction_file, source, tools, *extra):
+    return subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "verify_coverage",
+            "--instruction-file",
+            str(instruction_file),
+            "--source",
+            str(source),
+            "--tools-dir",
+            str(tools),
+            *extra,
+        ],
+        capture_output=True,
+        check=False,
+    )
+
+
+def prepare_coverage(
+    tmp_path,
+    final_text,
+    register=None,
+    instruction_text="Deliver report.txt.\n",
+    extra_files=None,
+):
+    app = tmp_path / "app"
+    app.mkdir(parents=True)
+    (app / "report.txt").write_text("starter\n")
+    for rel, content in (extra_files or {}).items():
+        (app / rel).write_text(content)
+    if register is not None:
+        (app / "register.json").write_text(json.dumps(register))
+    tools = tmp_path / "tools"
+    digest = run_digest(app, tools)
+    assert digest.returncode == 0, digest.stderr.decode()
+    (app / "report.txt").write_text(final_text)
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text(instruction_text)
+    if register is not None:
+        locked = run_lock_register(app / "register.json", tools, app)
+        assert locked.returncode == 0, locked.stderr.decode()
+    return app, tools, instruction, json.loads(digest.stdout)
+
+
+def test_verify_coverage_si_scaling_matches_kw_and_w_at_zero_tolerance(tmp_path):
+    register = {
+        "expected_artifact": "report.txt",
+        "verify_tokens": ["R-14"],
+        "verify_numbers": [{"val": 1, "unit": "kW", "rel_tol": 0}],
+    }
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "a", "Report R-14: measured 1,000 W.\n", register
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["pass"] is True
+    assert view["status"] == "CLEAN"
+    assert view["rank"] == [1, 1, 0, 1]
+    assert view["defects"] == []
+    assert encoded_len(view) + 1 <= dataplane.MAX_COVERAGE_BYTES
+
+    reverse = {
+        "expected_artifact": "report.txt",
+        "verify_tokens": ["R-14"],
+        "verify_numbers": [{"val": 1000, "unit": "W", "rel_tol": 0}],
+    }
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "b", "Report R-14: measured 1 kW.\n", reverse
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["pass"] is True
+    assert view["rank"] == [1, 1, 0, 1]
+
+    small = {
+        "expected_artifact": "report.txt",
+        "verify_numbers": [{"val": 900, "unit": "mm", "rel_tol": 0}],
+    }
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "c", "Clearance is 0.9 m.\n", small
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["pass"] is True
+    assert view["rank"] == [1, 0, 0, 1]
+
+
+def test_verify_coverage_incompatible_units_do_not_satisfy_requirement(tmp_path):
+    register = {
+        "expected_artifact": "report.txt",
+        "verify_numbers": [{"val": 1, "unit": "kW", "rel_tol": 0}],
+    }
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "a", "Measured delay: 5 s.\n", register
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    assert view["status"] == "CONFIRMED_DEFECT"
+    assert view["rank"] == [1, 0, 0, 0]
+    defect = view["defects"][0]
+    assert defect["status"] == "CONFIRMED_DEFECT"
+    assert defect["bound"] == "DELIVERABLE"
+    assert defect["code"] == "missing_number"
+
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "b", "Delay: 5 s. Power: 2 kW.\n", register
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    assert view["rank"] == [1, 0, 0, 0]
+    assert view["defects"][0]["code"] == "number_mismatch"
+
+
+def test_verify_coverage_boundary_tolerances_are_inclusive_and_bounded(tmp_path):
+    register = {
+        "expected_artifact": "report.txt",
+        "verify_numbers": [{"val": 1000, "unit": "W", "rel_tol": 0.01}],
+    }
+    cases = {
+        "high": ("Power 1010 W.\n", True),
+        "low": ("Power 990 W.\n", True),
+        "above": ("Power 1010.1 W.\n", False),
+        "below": ("Power 989.9 W.\n", False),
+        "scaled-high": ("Power 1.01 kW.\n", True),
+        "scaled-above": ("Power 1.0101 kW.\n", False),
+    }
+    for name, (text, passes) in cases.items():
+        app, tools, instruction, _ = prepare_coverage(tmp_path / name, text, register)
+        result = run_verify_coverage(instruction, app, tools)
+        assert result.returncode == 0, result.stderr.decode()
+        view = json.loads(result.stdout)
+        assert view["pass"] is passes, name
+        assert view["rank"] == [1, 0, 0, int(passes)], name
+
+    zero = {
+        "expected_artifact": "report.txt",
+        "verify_numbers": [
+            {"val": 1000, "unit": "W", "rel_tol": 0},
+            {"val": 0, "unit": "W", "rel_tol": 0},
+        ],
+    }
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "zero", "Power 1000 W and offset 0 W.\n", zero
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    view = json.loads(result.stdout)
+    assert view["pass"] is True
+    assert view["rank"] == [1, 0, 0, 2]
+
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "zero-off", "Power 1000.1 W and offset 0.1 W.\n", zero
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    assert view["rank"] == [1, 0, 0, 0]
+
+
+def test_verify_coverage_hard_tokens_and_register_absence(tmp_path):
+    register = {
+        "expected_artifact": "report.txt",
+        "verify_tokens": ["R-14", "door width 900 mm"],
+    }
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "a", "Report R-14: door width\n900 mm.\n", register
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    view = json.loads(result.stdout)
+    assert view["pass"] is True
+    assert view["rank"] == [1, 2, 0, 0]
+
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "b", "Report R-14 only.\n", register
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    assert view["rank"] == [1, 1, 0, 0]
+    defect = view["defects"][0]
+    assert defect["status"] == "CONFIRMED_DEFECT"
+    assert defect["bound"] == "HARD"
+    assert defect["code"] == "missing_token"
+    assert "door width 900 mm" in defect["message"]
+
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "c", "Final content without register.\n", None
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["file_gate"]["pass"] is True
+    assert view["pass"] is True
+    assert view["rank"] == [1, 0, 0, 0]
+    assert view["defects"] == []
+
+
+def test_verify_coverage_without_register_still_checks_conflicts(tmp_path):
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path,
+        "Draft cites conflict-000000000000 without an index entry.\n",
+        None,
+    )
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["file_gate"]["pass"] is True
+    assert view["pass"] is False
+    assert view["rank"] == [1, 0, 0, 0]
+    defect = view["defects"][0]
+    assert defect["status"] == "CONFIRMED_DEFECT"
+    assert defect["bound"] == "CONFLICT"
+    assert defect["code"] == "missing_conflict"
+    assert defect["target"] == "conflict-000000000000"
+
+
+def test_verify_coverage_resolves_conflict_ids_against_digest_index(tmp_path):
+    note = "RFI 14 accepted: door width 900 mm.\n"
+    app, tools, instruction, digest_view = prepare_coverage(
+        tmp_path,
+        "Final report.\n",
+        None,
+        extra_files={"notes.txt": note},
+    )
+    indexed = next(
+        item["id"] for item in digest_view["conflicts"] if item["source"] == "notes.txt"
+    )
+    register = {
+        "expected_artifact": "report.txt",
+        "conflict_ids": [indexed, "conflict-000000000000"],
+    }
+    (app / "register.json").write_text(json.dumps(register))
+    locked = run_lock_register(app / "register.json", tools, app)
+    assert locked.returncode == 0, locked.stderr.decode()
+
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    assert view["rank"] == [1, 0, 1, 0]
+    assert len(view["defects"]) == 1
+    defect = view["defects"][0]
+    assert defect["bound"] == "CONFLICT"
+    assert defect["code"] == "missing_conflict"
+    assert defect["target"] == "conflict-000000000000"
+
+
+def test_verify_coverage_orders_defects_and_prioritizes_file_validity(tmp_path):
+    register = {
+        "expected_artifact": "report.txt",
+        "verify_tokens": ["R-14"],
+        "verify_numbers": [{"val": 1, "unit": "kW", "rel_tol": 0}],
+        "conflict_ids": ["conflict-000000000000"],
+    }
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "all", "nothing useful\n", register
+    )
+    (app / "report.txt").unlink()
+    result = run_verify_coverage(instruction, app, tools)
+    view = json.loads(result.stdout)
+    assert [item["bound"] for item in view["defects"]] == [
+        "FILE_GATE",
+        "HARD",
+        "CONFLICT",
+        "DELIVERABLE",
+    ]
+    assert all(item["status"] == "CONFIRMED_DEFECT" for item in view["defects"])
+    assert view["rank"] == [0, 0, 0, 0]
+
+    note = "RFI 14 accepted: door width 900 mm.\n"
+    valid_register = {
+        "expected_artifact": "report.txt",
+        "verify_tokens": ["R-14"],
+    }
+    app, tools, instruction, _ = prepare_coverage(
+        tmp_path / "valid", "Report R-14.\n", valid_register
+    )
+    first = json.loads(run_verify_coverage(instruction, app, tools).stdout)
+    second = json.loads(run_verify_coverage(instruction, app, tools).stdout)
+    assert first["rank"] == second["rank"] == [1, 1, 0, 0]
+
+    conflict_register = {
+        "expected_artifact": "report.txt",
+        "conflict_ids": ["placeholder"],
+    }
+    app, tools, instruction, digest_view = prepare_coverage(
+        tmp_path / "invalid",
+        "Final text.\n",
+        None,
+        extra_files={"notes.txt": note},
+    )
+    indexed = next(
+        item["id"] for item in digest_view["conflicts"] if item["source"] == "notes.txt"
+    )
+    conflict_register["conflict_ids"] = [indexed, "conflict-000000000000"]
+    (app / "register.json").write_text(json.dumps(conflict_register))
+    locked = run_lock_register(app / "register.json", tools, app)
+    assert locked.returncode == 0, locked.stderr.decode()
+    (app / "report.txt").unlink()
+    broken = json.loads(run_verify_coverage(instruction, app, tools).stdout)
+    assert broken["rank"] == [0, 0, 1, 0]
+    assert first["rank"] > broken["rank"]
+
+
+def test_verify_coverage_reads_tokens_and_numbers_from_docx(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    report = app / "report.docx"
+    write_docx(report, ["starter"])
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    write_docx(report, ["R-14", "Power 1,000 W"])
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Deliver report.docx.\n")
+    register = {
+        "expected_artifact": "report.docx",
+        "verify_tokens": ["R-14"],
+        "verify_numbers": [{"val": 1, "unit": "kW", "rel_tol": 0}],
+    }
+    source = app / "register.json"
+    source.write_text(json.dumps(register))
+    locked = run_lock_register(source, tools, app)
+    assert locked.returncode == 0, locked.stderr.decode()
+
+    result = run_verify_coverage(instruction, app, tools)
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["pass"] is True
+    assert view["rank"] == [1, 1, 0, 1]
+
+
+def test_verify_coverage_output_is_bounded_to_32kb(tmp_path):
+    register = {
+        "expected_artifact": "report.txt",
+        "verify_tokens": [f"token-{index:04d}-" + "x" * 80 for index in range(400)],
+        "verify_numbers": [
+            {"val": index + 0.5, "unit": "kW", "rel_tol": 0.01} for index in range(400)
+        ],
+        "conflict_ids": [f"conflict-{index:012x}" for index in range(100)],
+    }
+    app, tools, instruction, _ = prepare_coverage(tmp_path, "tiny final\n", register)
+    result = run_verify_coverage(instruction, app, tools)
+
+    assert result.returncode == 0, result.stderr.decode()
+    assert len(result.stdout) <= dataplane.MAX_COVERAGE_BYTES
+    view = json.loads(result.stdout)
+    assert {"pass", "rank", "file_gate", "defects", "warnings"} <= set(view)
+    assert view["truncated"] is True
+    assert encoded_len(view) + 1 <= dataplane.MAX_COVERAGE_BYTES
+
+
+def test_verify_coverage_missing_instruction_file_exits_2(tmp_path):
+    result = run_verify_coverage(tmp_path / "missing.md", tmp_path, tmp_path / "tools")
+    assert result.returncode == 2
+    assert b"Traceback" not in result.stderr

@@ -44,6 +44,14 @@ MAX_LOOKUP_BYTES = 12 * 1024
 MAX_REGISTER_BYTES = 16 * 1024
 MAX_REGISTER_INPUT_BYTES = 512 * 1024
 MAX_FILE_GATE_BYTES = 32 * 1024
+MAX_COVERAGE_BYTES = 32 * 1024
+CONFIRMED_DEFECT = "CONFIRMED_DEFECT"
+COVERAGE_BOUNDS = ("FILE_GATE", "HARD", "CONFLICT", "DELIVERABLE")
+CONFLICT_ID_RE = re.compile(r"\bconflict-[0-9a-f]{12}\b")
+QUANTITY_RE = re.compile(
+    r"(?<![A-Za-z0-9_.,-])([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+    r"(?:[eE][-+]?\d+)?)\s*([A-Za-zµμ°%][A-Za-zµμ°%/^0-9-]*)?"
+)
 MAX_INSTRUCTION_BYTES = 512 * 1024
 MAX_GATE_DEFECTS = 200
 MAX_FORMULA_ISSUES = 20
@@ -2371,6 +2379,340 @@ def file_gate(
     )
 
 
+SI_PREFIX_FACTORS = {
+    "G": 1e9,
+    "M": 1e6,
+    "k": 1e3,
+    "c": 1e-2,
+    "m": 1e-3,
+    "u": 1e-6,
+    "µ": 1e-6,
+    "μ": 1e-6,
+}
+BASE_UNITS: dict[str, str] = {
+    "W": "power",
+    "s": "time",
+    "m": "length",
+    "g": "mass",
+    "J": "energy",
+    "N": "force",
+    "Pa": "pressure",
+    "Hz": "frequency",
+    "V": "voltage",
+    "A": "current",
+    "L": "volume",
+    "K": "temperature",
+}
+UNIT_ALIASES: dict[str, tuple[str, float]] = {
+    "min": ("time", 60.0),
+    "h": ("time", 3600.0),
+    "second": ("time", 1.0),
+    "seconds": ("time", 1.0),
+    "watt": ("power", 1.0),
+    "watts": ("power", 1.0),
+    "meter": ("length", 1.0),
+    "meters": ("length", 1.0),
+    "metre": ("length", 1.0),
+    "metres": ("length", 1.0),
+    "gram": ("mass", 1.0),
+    "grams": ("mass", 1.0),
+}
+
+
+def _unit_info(unit: str) -> tuple[str, float]:
+    alias = UNIT_ALIASES.get(unit)
+    if alias is not None:
+        return alias
+    base = BASE_UNITS.get(unit)
+    if base is not None:
+        return base, 1.0
+    if len(unit) >= 2:
+        factor = SI_PREFIX_FACTORS.get(unit[0])
+        base = BASE_UNITS.get(unit[1:])
+        if factor is not None and base is not None:
+            return base, factor
+    return f"unit:{unit}", 1.0
+
+
+def _quantity_index(text: str) -> dict[str, list[float]]:
+    index: dict[str, list[float]] = {}
+    for match in QUANTITY_RE.finditer(text):
+        unit = match.group(2)
+        if not unit:
+            continue
+        try:
+            value = float(match.group(1).replace(",", ""))
+        except ValueError:
+            continue
+        if not math.isfinite(value):
+            continue
+        dimension, factor = _unit_info(unit)
+        index.setdefault(dimension, []).append(value * factor)
+    return index
+
+
+def _normalize_space(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _conflict_index_ids(tools: Path) -> tuple[set[str] | None, str | None]:
+    path = tools / "index.db"
+    if not path.is_file():
+        return None, f"conflict index not found: {path}"
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return None, f"conflict index unavailable: {_short(exc)}"
+    try:
+        rows = connection.execute("SELECT id FROM conflicts").fetchall()
+    except sqlite3.Error as exc:
+        return None, f"conflict index unreadable: {_short(exc)}"
+    finally:
+        connection.close()
+    return {row[0] for row in rows}, None
+
+
+def _deliverable_texts(
+    app: Path, targets: list[dict[str, Any]], warnings: list[str]
+) -> list[str]:
+    texts: list[str] = []
+    seen: set[str] = set()
+    for entry in targets:
+        rel = entry.get("path")
+        if not isinstance(rel, str) or rel in seen:
+            continue
+        seen.add(rel)
+        try:
+            path = _safe_path(app, rel)
+        except (OSError, ValueError):
+            continue
+        if not path.is_file():
+            continue
+        kind = _kind_for(path)
+        if kind == "other":
+            continue
+        if kind == "text":
+            try:
+                data, truncated = _read_capped(path, MAX_TEXT_BYTES)
+            except OSError as exc:
+                _warn(warnings, f"{rel}: deliverable unreadable: {_short(exc)}")
+                continue
+            if truncated:
+                _warn(
+                    warnings,
+                    f"{rel}: deliverable text truncated at {MAX_TEXT_BYTES} bytes",
+                )
+            texts.append(data.decode("utf-8", errors="replace"))
+            continue
+        parsed = _parse_with_timeout(path, rel, kind, PARSE_TIMEOUT_SEC)
+        for message in parsed.warnings:
+            _warn(warnings, message)
+        if parsed.status != "ok":
+            continue
+        parts = [rule["text"] for rule in parsed.rules]
+        for table in parsed.tables:
+            for row in table["rows"]:
+                parts.append(" ".join(cell for cell in row if cell))
+        for item in parsed.cad:
+            parts.extend(item.get("texts", []))
+            parts.extend(item.get("names", []))
+        texts.append("\n".join(parts))
+    return texts
+
+
+def _add_confirmed_defect(
+    defects: list[dict[str, str]],
+    bound: str,
+    code: str,
+    target: str,
+    message: str,
+) -> None:
+    if len(defects) >= MAX_GATE_DEFECTS:
+        return
+    defects.append(
+        {
+            "status": CONFIRMED_DEFECT,
+            "bound": bound,
+            "code": code,
+            "target": _clip_text(target, MAX_WARNING_CHARS),
+            "message": _clip_text(" ".join(message.split()), MAX_WARNING_CHARS),
+        }
+    )
+
+
+def _fit_coverage(view: dict[str, Any]) -> dict[str, Any]:
+    limit = MAX_COVERAGE_BYTES - 1
+    view.setdefault("truncated", False)
+
+    def size() -> int:
+        return len((_dumps(view) + "\n").encode("utf-8"))
+
+    while size() > limit:
+        trimmed = False
+        gate = view.get("file_gate")
+        if isinstance(gate, dict):
+            for key in ("warnings", "targets", "defects"):
+                items = gate.get(key)
+                if isinstance(items, list) and items:
+                    items.pop()
+                    gate["truncated"] = True
+                    view["truncated"] = True
+                    trimmed = True
+                    break
+        if trimmed:
+            continue
+        for key in ("warnings", "defects"):
+            items = view.get(key)
+            if isinstance(items, list) and items:
+                items.pop()
+                view["truncated"] = True
+                trimmed = True
+                break
+        if trimmed:
+            continue
+        clipped = False
+        for item in view.get("defects", []):
+            if not isinstance(item, dict):
+                continue
+            for field_name in ("message", "target", "code"):
+                value = item.get(field_name)
+                if isinstance(value, str) and len(value) > 40:
+                    item[field_name] = value[:40]
+                    clipped = True
+                    break
+            if clipped:
+                break
+        if clipped:
+            view["truncated"] = True
+            continue
+        break
+    return view
+
+
+def verify_coverage(
+    instruction_file: str | os.PathLike[str],
+    source: str | os.PathLike[str] = APP_ROOT,
+    tools_dir: str | os.PathLike[str] = TOOLS_DIR,
+    mcp_evidence: str | os.PathLike[str] | None = None,
+    soffice: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Rank file gate, token, conflict and numeric coverage defects."""
+    gate = file_gate(instruction_file, source, tools_dir, mcp_evidence, soffice)
+    app = Path(source)
+    tools = Path(tools_dir)
+    instruction_path = Path(instruction_file)
+    try:
+        raw, _ = _read_capped(instruction_path, MAX_INSTRUCTION_BYTES)
+        instruction = raw.decode("utf-8", errors="replace")
+    except OSError:
+        instruction = ""
+    warnings: list[str] = []
+    try:
+        register = load_register(tools, app)
+    except (OSError, TypeError, ValueError) as exc:
+        register = None
+        _warn(warnings, f"register unavailable: {_short(exc)}")
+    texts = _deliverable_texts(app, gate.get("targets", []), warnings)
+    defects: list[dict[str, str]] = []
+    for defect in gate.get("defects", []):
+        _add_confirmed_defect(
+            defects,
+            "FILE_GATE",
+            str(defect.get("code", "defect")),
+            str(defect.get("target", "")),
+            str(defect.get("message", "")),
+        )
+    normalized_texts = [_normalize_space(text) for text in texts]
+    tokens = register["verify_tokens"] if register is not None else []
+    hard_bound = 0
+    for token in tokens:
+        needle = _normalize_space(token)
+        if any(needle in text for text in normalized_texts):
+            hard_bound += 1
+        else:
+            _add_confirmed_defect(
+                defects,
+                "HARD",
+                "missing_token",
+                "deliverable",
+                f"required token not found: {token}",
+            )
+    conflict_refs: list[str] = []
+
+    def add_refs(items: list[str]) -> None:
+        for item in items:
+            if item not in conflict_refs:
+                conflict_refs.append(item)
+
+    if register is not None:
+        add_refs(register["conflict_ids"])
+    add_refs(CONFLICT_ID_RE.findall(instruction))
+    for text in texts:
+        add_refs(CONFLICT_ID_RE.findall(text))
+    conflict_bound = 0
+    if conflict_refs:
+        indexed, problem = _conflict_index_ids(tools)
+        if problem is not None:
+            _warn(warnings, problem)
+        for ref in conflict_refs:
+            if indexed is not None and ref in indexed:
+                conflict_bound += 1
+            else:
+                _add_confirmed_defect(
+                    defects,
+                    "CONFLICT",
+                    "missing_conflict",
+                    ref,
+                    f"conflict reference not found in index: {ref}",
+                )
+    quantities: dict[str, list[float]] = {}
+    for text in texts:
+        for dimension, values in _quantity_index(text).items():
+            quantities.setdefault(dimension, []).extend(values)
+    numbers = register["verify_numbers"] if register is not None else []
+    soft_bound = 0
+    for item in numbers:
+        dimension, factor = _unit_info(str(item["unit"]))
+        expected = float(item["val"]) * factor
+        tolerance = float(item["rel_tol"]) * abs(expected)
+        epsilon = 1e-12 * max(1.0, abs(expected))
+        candidates = quantities.get(dimension, [])
+        if any(abs(actual - expected) <= tolerance + epsilon for actual in candidates):
+            soft_bound += 1
+            continue
+        if candidates:
+            _add_confirmed_defect(
+                defects,
+                "DELIVERABLE",
+                "number_mismatch",
+                "deliverable",
+                f"reported {item['val']} {item['unit']} "
+                f"outside rel_tol {item['rel_tol']}",
+            )
+        else:
+            _add_confirmed_defect(
+                defects,
+                "DELIVERABLE",
+                "missing_number",
+                "deliverable",
+                f"no reported value with compatible unit for "
+                f"{item['val']} {item['unit']}",
+            )
+    order = {bound: index for index, bound in enumerate(COVERAGE_BOUNDS)}
+    defects.sort(key=lambda defect: order[defect["bound"]])
+    gate_pass = bool(gate.get("pass"))
+    view: dict[str, Any] = {
+        "pass": gate_pass and not defects,
+        "status": CONFIRMED_DEFECT if defects else "CLEAN",
+        "rank": [int(gate_pass), hard_bound, conflict_bound, soft_bound],
+        "file_gate": gate,
+        "defects": defects,
+        "warnings": warnings,
+        "truncated": False,
+    }
+    return _fit_coverage(view)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -2416,6 +2758,13 @@ def main(argv: list[str] | None = None) -> int:
     gate_command.add_argument("--source", default=str(APP_ROOT))
     gate_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
     gate_command.add_argument("--mcp-evidence", default=None)
+    coverage_command = commands.add_parser(
+        "verify_coverage", help="verify deliverables against instruction and register"
+    )
+    coverage_command.add_argument("--instruction-file", required=True)
+    coverage_command.add_argument("--source", default=str(APP_ROOT))
+    coverage_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
+    coverage_command.add_argument("--mcp-evidence", default=None)
     args = parser.parse_args(argv)
     try:
         if args.command == "render_crop":
@@ -2435,6 +2784,13 @@ def main(argv: list[str] | None = None) -> int:
             view = lock_register(args.register, args.tools_dir, args.app_root)
         elif args.command == "file_gate":
             view = file_gate(
+                args.instruction_file,
+                args.source,
+                args.tools_dir,
+                args.mcp_evidence,
+            )
+        elif args.command == "verify_coverage":
+            view = verify_coverage(
                 args.instruction_file,
                 args.source,
                 args.tools_dir,

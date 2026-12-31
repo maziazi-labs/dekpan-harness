@@ -42,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, NamedTuple, Self
 from urllib.parse import urlsplit, urlunsplit
 
+import harness
 import taskbridge
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -203,6 +204,24 @@ def normalize_profile(profile: str | None = None) -> str:
     if value not in PROFILES:
         raise ValueError(f"Unknown profile: {profile!r}")
     return value
+
+
+def task_profile(instruction: str) -> str:
+    """Returns the task profile for an instruction.
+
+    An explicit `TASK_PROFILE` override wins; otherwise the profile is
+    classified from the instruction text alone, never from task names or IDs.
+
+    Args:
+      instruction: Original task instruction text.
+
+    Returns:
+      `MEMO`, `DESIGN` or `HYBRID`.
+    """
+    override = os.environ.get(PROFILE_ENV, "").strip()
+    if override:
+        return normalize_profile(override)
+    return harness.classify_instruction(instruction)
 
 
 def reasoning_effort(profile: str | None = None) -> str:
@@ -1421,6 +1440,7 @@ async def solve(session: taskbridge.Session) -> str:
       The final message produced by Hermes.
     """
     started = time.monotonic()
+    profile = task_profile(session.instruction)
     limits = getattr(session, "limits", None)
     total = limits.get("agent_timeout_sec") if isinstance(limits, dict) else None
     if isinstance(total, bool) or not isinstance(total, (int, float)) or total <= 0:
@@ -1442,10 +1462,15 @@ async def solve(session: taskbridge.Session) -> str:
             (home / "cache").mkdir()
             (home / "cache" / "terminal-output").touch()
             query = home / "task.md"
-            query.write_text(session.instruction)
-            with ModelRelay(
-                session, os.environ.get(PROFILE_ENV, "MEMO")
-            ) as model_relay:
+            query.write_text(
+                await harness.prepare_query(
+                    session,
+                    session.instruction,
+                    profile,
+                    digest_seconds=budget.digest,
+                )
+            )
+            with ModelRelay(session, profile) as model_relay:
                 provider, model, model_env = model_provider(model_relay)
                 async with taskbridge.Relay(session) as relay:
                     # written as JSON, which is valid YAML, so serve.py does not need PyYAML

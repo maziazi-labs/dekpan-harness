@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -295,3 +296,416 @@ def test_taskbridge_cancel_kills_term_ignoring_group_once(tmp_path, monkeypatch)
     pids = read_pids(pid_file)
     assert len(pids) == 2
     assert wait_gone(pids)
+
+
+DIGEST_FIXTURE = {
+    "root": "/app",
+    "inventory": [
+        {
+            "path": "spec.txt",
+            "size": 42,
+            "sha256": "a" * 64,
+            "kind": "other",
+            "status": "ok",
+        }
+    ],
+    "rules": [{"source": "spec.txt", "line": 2, "text": "Door width 900 mm"}],
+    "tables": [],
+    "cad": [],
+    "conflicts": [
+        {
+            "id": "conflict-abc123def456",
+            "source": "spec.txt",
+            "line": 4,
+            "anchor": "spec.txt:4",
+            "kind": "superseded",
+            "text": "Rev B supersedes Rev A",
+        }
+    ],
+    "warnings": [],
+}
+DIGEST_STDOUT = json.dumps(DIGEST_FIXTURE, ensure_ascii=False, separators=(",", ":"))
+
+REGISTER_GUIDANCE = (
+    "## Evidence register\n"
+    "Write /app/register.json before generating deliverables with:\n"
+    '- "expected_artifact": relative deliverable path or list of paths under /app;\n'
+    '- "verify_tokens": exact strings from the instruction or controlling documents;\n'
+    '- "verify_numbers": list of {"val": number, "unit": text, "rel_tol": number};\n'
+    '- "conflict_ids": governing conflict IDs from the digest.\n'
+    "Then lock it: python3 /tmp/_ple_tools/ple_dataplane.py lock-register "
+    "/app/register.json --tools-dir /tmp/_ple_tools --app-root /app\n"
+    "Re-run lock-register after editing; a missing register is allowed, but an "
+    "invalid or unlocked register is not.\n"
+    "\n"
+    "## Scratch and lossless spilling\n"
+    "Keep scratch work and long command output under /tmp/_ple_work/, outside "
+    "/app. Redirect complete output to a file there and print only the bounded "
+    "excerpt you need, so nothing is lost and /app holds only inputs and "
+    "deliverables."
+)
+
+MEMO_GUIDANCE = (
+    "Focus on the written deliverable. Keep every figure traceable to the "
+    "inputs or verified evidence, cite exact source locations and conflict "
+    "IDs, and match the requested audience and format."
+)
+DESIGN_GUIDANCE = (
+    "Focus on the engineering artifact and its calculations. Show governing "
+    "values, units, formulas and checks, resolve authority conflicts by "
+    "conflict ID, and verify every deliverable opens and calculates cleanly."
+)
+HYBRID_GUIDANCE = (
+    "Deliver both the written response and the engineering artifact. Keep "
+    "figures identical across them, resolve authority conflicts by conflict "
+    "ID, and verify every deliverable before finishing."
+)
+
+GOLDEN_QUERIES = {
+    ("MEMO", "ok"): (
+        "Write a validation memo summarizing the fire test results.\n"
+        "\n"
+        "## Task profile: MEMO\n"
+        f"{MEMO_GUIDANCE}\n"
+        "\n"
+        "## Evidence digest\n"
+        "Bounded digest output from /app (lossless copy at "
+        "/tmp/_ple_work/digest.json; helper and index in /tmp/_ple_tools/):\n"
+        f"{DIGEST_STDOUT}\n"
+        "\n"
+        "## Conflict IDs\n"
+        "- conflict-abc123def456\n"
+        "\n"
+        f"{REGISTER_GUIDANCE}"
+    ),
+    ("DESIGN", "ok"): (
+        "Create an IFC model and a spreadsheet calculation for the foundation "
+        "sizing.\n"
+        "\n"
+        "## Task profile: DESIGN\n"
+        f"{DESIGN_GUIDANCE}\n"
+        "\n"
+        "## Evidence digest\n"
+        "Bounded digest output from /app (lossless copy at "
+        "/tmp/_ple_work/digest.json; helper and index in /tmp/_ple_tools/):\n"
+        f"{DIGEST_STDOUT}\n"
+        "\n"
+        "## Conflict IDs\n"
+        "- conflict-abc123def456\n"
+        "\n"
+        f"{REGISTER_GUIDANCE}"
+    ),
+    ("HYBRID", "ok"): (
+        "Build a spreadsheet calculation and write a memo explaining the "
+        "recommendations.\n"
+        "\n"
+        "## Task profile: HYBRID\n"
+        f"{HYBRID_GUIDANCE}\n"
+        "\n"
+        "## Evidence digest\n"
+        "Bounded digest output from /app (lossless copy at "
+        "/tmp/_ple_work/digest.json; helper and index in /tmp/_ple_tools/):\n"
+        f"{DIGEST_STDOUT}\n"
+        "\n"
+        "## Conflict IDs\n"
+        "- conflict-abc123def456\n"
+        "\n"
+        f"{REGISTER_GUIDANCE}"
+    ),
+    ("MEMO", "disabled"): "Write a validation memo summarizing the fire test results.",
+    ("DESIGN", "unavailable"): (
+        "Create an IFC model and a spreadsheet calculation for the foundation "
+        "sizing.\n"
+        "\n"
+        "## Task profile: DESIGN\n"
+        f"{DESIGN_GUIDANCE}\n"
+        "\n"
+        "## Evidence digest\n"
+        "The evidence digest was unavailable; continue with the original "
+        "instruction and inspect the files under /app directly.\n"
+        "\n"
+        "## Conflict IDs\n"
+        "(digest unavailable)\n"
+        "\n"
+        f"{REGISTER_GUIDANCE}"
+    ),
+    ("HYBRID", "timeout"): (
+        "Build a spreadsheet calculation and write a memo explaining the "
+        "recommendations.\n"
+        "\n"
+        "## Task profile: HYBRID\n"
+        f"{HYBRID_GUIDANCE}\n"
+        "\n"
+        "## Evidence digest\n"
+        "The evidence digest timed out within the digest budget; continue "
+        "with the original instruction and inspect the files under /app "
+        "directly.\n"
+        "\n"
+        "## Conflict IDs\n"
+        "(digest unavailable)\n"
+        "\n"
+        f"{REGISTER_GUIDANCE}"
+    ),
+}
+
+PROFILE_INSTRUCTIONS = {
+    "MEMO": "Write a validation memo summarizing the fire test results.",
+    "DESIGN": (
+        "Create an IFC model and a spreadsheet calculation for the foundation sizing."
+    ),
+    "HYBRID": (
+        "Build a spreadsheet calculation and write a memo explaining the "
+        "recommendations."
+    ),
+}
+
+
+def test_classify_profiles_from_instruction_text_and_document_tie_breaks():
+    import harness
+
+    for profile, instruction in PROFILE_INSTRUCTIONS.items():
+        assert harness.classify_instruction(instruction) == profile
+    # Presence wins over repetition or order.
+    assert (
+        harness.classify_instruction("memo memo memo letter report model") == "HYBRID"
+    )
+    assert harness.classify_instruction("design the model; write the memo") == "HYBRID"
+    # No cues falls back to the written-response profile.
+    assert harness.classify_instruction("") == "MEMO"
+    assert harness.classify_instruction("respond to the customer") == "MEMO"
+
+
+def test_golden_queries_cover_profiles_and_digest_paths():
+    import harness
+
+    for (profile, status), expected in GOLDEN_QUERIES.items():
+        instruction = PROFILE_INSTRUCTIONS[profile]
+        digest = DIGEST_STDOUT if status == "ok" else None
+        query = harness.build_query(instruction, profile, digest=digest, status=status)
+        assert query == expected
+        assert query.startswith(instruction)
+
+
+class FakeContainerSession:
+    """Exec script for deploy and digest calls in the task container."""
+
+    def __init__(self, exec_results, *, instruction="work", task=None):
+        self.exec_results = list(exec_results)
+        self.commands = []
+        self.instruction = instruction
+        self.workdir = "/app"
+        self.mcp_servers = []
+        self.limits = {"agent_timeout_sec": 600}
+        self.final_message = ""
+        self.task = task or {}
+        self.log = AsyncMock()
+        self.usage = AsyncMock()
+
+    async def exec(self, command, timeout_sec=120):
+        self.commands.append((command, timeout_sec))
+        item = self.exec_results.pop(0)
+        if callable(item):
+            return await item(command, timeout_sec)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def test_prepare_query_deploys_spills_and_runs_digest_within_budget(monkeypatch):
+    import harness
+
+    monkeypatch.setenv("ENABLE_DIGEST_REGISTER", "1")
+    session = FakeContainerSession(
+        [
+            {"exit_code": 0, "output": ""},
+            {"exit_code": 0, "output": DIGEST_STDOUT + "\n"},
+        ],
+        instruction=PROFILE_INSTRUCTIONS["DESIGN"],
+    )
+
+    query = asyncio.run(
+        harness.prepare_query(
+            session,
+            session.instruction,
+            "DESIGN",
+            digest_seconds=30,
+        )
+    )
+
+    assert query == GOLDEN_QUERIES[("DESIGN", "ok")]
+    assert len(session.commands) == 2
+    deploy_cmd, deploy_timeout = session.commands[0]
+    digest_cmd, digest_timeout = session.commands[1]
+    assert "base64 -d > /tmp/_ple_tools/ple_dataplane.py" in deploy_cmd
+    assert deploy_cmd.startswith("mkdir -p /tmp/_ple_tools /tmp/_ple_work")
+    assert 0 < deploy_timeout <= 30
+    assert "digest /app --tools-dir /tmp/_ple_tools" in digest_cmd
+    assert "| tee /tmp/_ple_work/digest.json" in digest_cmd
+    assert 0 < digest_timeout <= 30
+
+
+def test_prepare_query_degrades_when_tools_are_unavailable(monkeypatch):
+    import harness
+
+    monkeypatch.setenv("ENABLE_DIGEST_REGISTER", "1")
+    session = FakeContainerSession(
+        [taskbridge.TaskError("container unavailable")],
+        instruction=PROFILE_INSTRUCTIONS["DESIGN"],
+    )
+
+    query = asyncio.run(
+        harness.prepare_query(
+            session,
+            session.instruction,
+            "DESIGN",
+            digest_seconds=30,
+        )
+    )
+
+    assert query == GOLDEN_QUERIES[("DESIGN", "unavailable")]
+    assert query.startswith(session.instruction)
+    assert len(session.commands) == 1
+
+
+def test_prepare_query_degrades_on_digest_timeout_within_budget(monkeypatch):
+    import harness
+
+    monkeypatch.setenv("ENABLE_DIGEST_REGISTER", "1")
+
+    async def hang(command, timeout_sec):
+        await asyncio.sleep(60)
+        return {"exit_code": 0, "output": ""}
+
+    session = FakeContainerSession(
+        [{"exit_code": 0, "output": ""}, hang],
+        instruction=PROFILE_INSTRUCTIONS["HYBRID"],
+    )
+    started = time.monotonic()
+    query = asyncio.run(
+        harness.prepare_query(
+            session,
+            session.instruction,
+            "HYBRID",
+            digest_seconds=0.05,
+        )
+    )
+    elapsed = time.monotonic() - started
+
+    assert query == GOLDEN_QUERIES[("HYBRID", "timeout")]
+    assert query.startswith(session.instruction)
+    assert elapsed < 1.0
+    assert len(session.commands) == 2
+
+
+def test_prepare_query_bypasses_enrichment_when_digest_disabled(monkeypatch):
+    import harness
+
+    monkeypatch.delenv("ENABLE_DIGEST_REGISTER", raising=False)
+    session = FakeContainerSession(
+        [], instruction=PROFILE_INSTRUCTIONS["MEMO"], task={"id": "a"}
+    )
+
+    query = asyncio.run(
+        harness.prepare_query(
+            session,
+            session.instruction,
+            "MEMO",
+            digest_seconds=30,
+        )
+    )
+
+    assert query == PROFILE_INSTRUCTIONS["MEMO"]
+    assert session.commands == []
+
+
+def test_solve_propagates_classified_profile_query_and_effort(monkeypatch):
+    monkeypatch.delenv("TASK_PROFILE", raising=False)
+    monkeypatch.delenv("ENABLE_DIGEST_REGISTER", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
+    monkeypatch.setenv("MODEL_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("MODEL_API_KEY", "fake-key")
+    captured = {}
+
+    async def fake_run(argv, session, **kwargs):
+        query_path = argv[argv.index("--query-file") + 1]
+        captured["query"] = Path(query_path).read_text(encoding="utf-8")
+        captured["config"] = json.loads(
+            (Path(kwargs["cwd"]) / "config.yaml").read_text(encoding="utf-8")
+        )
+        return taskbridge.Finished(0, "", False)
+
+    monkeypatch.setattr(serve, "_run_hermes", fake_run)
+    results = []
+    for task_id in ("renamed-one", "renamed-two"):
+        session = FakeContainerSession(
+            [],
+            instruction=PROFILE_INSTRUCTIONS["DESIGN"],
+            task={"id": task_id, "title": task_id},
+        )
+        asyncio.run(serve.solve(session))
+        results.append((captured["query"], captured["config"]))
+    first_query, first_config = results[0]
+    second_query, second_config = results[1]
+    assert first_query == second_query
+    assert first_query == PROFILE_INSTRUCTIONS["DESIGN"]
+    assert first_config["agent"]["reasoning_effort"] == "high"
+    assert second_config["agent"]["reasoning_effort"] == "high"
+
+
+def test_solve_with_digest_enabled_appends_evidence_and_high_effort(monkeypatch):
+    monkeypatch.delenv("TASK_PROFILE", raising=False)
+    monkeypatch.setenv("ENABLE_DIGEST_REGISTER", "1")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
+    monkeypatch.setenv("MODEL_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("MODEL_API_KEY", "fake-key")
+    captured = {}
+
+    async def fake_run(argv, session, **kwargs):
+        query_path = argv[argv.index("--query-file") + 1]
+        captured["query"] = Path(query_path).read_text(encoding="utf-8")
+        captured["config"] = json.loads(
+            (Path(kwargs["cwd"]) / "config.yaml").read_text(encoding="utf-8")
+        )
+        return taskbridge.Finished(0, "", False)
+
+    monkeypatch.setattr(serve, "_run_hermes", fake_run)
+    session = FakeContainerSession(
+        [
+            {"exit_code": 0, "output": ""},
+            {"exit_code": 0, "output": DIGEST_STDOUT + "\n"},
+        ],
+        instruction=PROFILE_INSTRUCTIONS["HYBRID"],
+    )
+
+    asyncio.run(serve.solve(session))
+
+    assert captured["query"] == GOLDEN_QUERIES[("HYBRID", "ok")]
+    assert captured["config"]["agent"]["reasoning_effort"] == "high"
+    assert len(session.commands) == 2
+
+
+def test_prepare_query_degrades_when_digest_output_is_missing(monkeypatch):
+    import harness
+
+    monkeypatch.setenv("ENABLE_DIGEST_REGISTER", "1")
+    session = FakeContainerSession(
+        [
+            {"exit_code": 0, "output": ""},
+            {"exit_code": 0, "output": ""},
+        ],
+        instruction=PROFILE_INSTRUCTIONS["DESIGN"],
+    )
+
+    query = asyncio.run(
+        harness.prepare_query(
+            session,
+            session.instruction,
+            "DESIGN",
+            digest_seconds=30,
+        )
+    )
+
+    assert query == GOLDEN_QUERIES[("DESIGN", "unavailable")]
+    assert query.startswith(session.instruction)

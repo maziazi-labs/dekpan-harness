@@ -2076,3 +2076,34 @@ def test_file_gate_output_is_bounded_to_32kb(tmp_path):
     assert {"pass", "targets", "warnings", "defects"} <= set(view)
     assert encoded_len(view) + 1 <= dataplane.MAX_FILE_GATE_BYTES
     assert view["truncated"] is True
+
+
+def test_file_gate_bare_filename_before_sentence_period_is_explicit_target(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "notes.txt").write_text("starter\n")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    (app / "stray.txt").write_text("valid stray change\n")
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Save the result to report.xlsx.\n")
+
+    result = run_file_gate(instruction, app, tools)
+
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    assert [target["path"] for target in view["targets"]] == ["report.xlsx"]
+    assert view["targets"][0]["status"] == "missing"
+    assert any(
+        defect["target"] == "report.xlsx" and defect["code"] == "missing"
+        for defect in view["defects"]
+    )
+
+
+def test_instruction_targets_or_actions_across_repeated_paths():
+    text = (
+        "Read data.xlsx and create report.xlsx from it. "
+        "Then update data.xlsx with totals."
+    )
+
+    assert set(dataplane._instruction_targets(text)) == {"data.xlsx", "report.xlsx"}

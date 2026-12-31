@@ -57,12 +57,14 @@ ARTIFACT_SUFFIX_RE = (
 )
 FILE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./~$-])((?:\./|/app/)?[A-Za-z0-9_.-]+"
-    r"(?:/[A-Za-z0-9_.-]+)*\." + ARTIFACT_SUFFIX_RE + r")(?![A-Za-z0-9_./-])",
+    r"(?:/[A-Za-z0-9_.-]+)*\."
+    + ARTIFACT_SUFFIX_RE
+    + r")(?![A-Za-z0-9_/-])(?!\.[A-Za-z0-9])",
     re.IGNORECASE,
 )
 APP_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./~$-])(/app/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)"
-    r"(?![A-Za-z0-9_./-])"
+    r"(?![A-Za-z0-9_/-])(?!\.[A-Za-z0-9])"
 )
 ACTION_VERB_RE = re.compile(
     r"\b(?:create|write|save|produce|generate|output|deliver|submit|export|"
@@ -1683,32 +1685,30 @@ def _instruction_targets(text: str) -> list[str]:
         for match in pattern.finditer(text):
             matches.append((match.start(), match.group(1)))
     matches.sort()
-    candidates: list[tuple[str, bool]] = []
-    seen: set[str] = set()
+    order: list[str] = []
+    action_flags: dict[str, bool] = {}
     for start, token in matches:
         rel = token.strip("`'\"()[]<>.,;:")
         if rel.startswith("/app/"):
             rel = rel[5:]
         elif rel.startswith("./"):
             rel = rel[2:]
-        if not rel or rel in seen:
+        if not rel:
             continue
         try:
             _safe_rel(rel)
         except ValueError:
             continue
-        seen.add(rel)
         prefix = text[max(0, start - 100) : start]
         segment = re.split(r"[\n;]|(?<=[.!?])\s+", prefix)[-1]
-        candidates.append((rel, bool(ACTION_VERB_RE.search(segment))))
-    chosen = [rel for rel, action in candidates if action] or [
-        rel for rel, _action in candidates
-    ]
-    ordered: list[str] = []
-    for rel in chosen:
-        if rel not in ordered:
-            ordered.append(rel)
-    return ordered
+        is_action = bool(ACTION_VERB_RE.search(segment))
+        if rel not in action_flags:
+            action_flags[rel] = is_action
+            order.append(rel)
+        else:
+            action_flags[rel] = action_flags[rel] or is_action
+    chosen = [rel for rel in order if action_flags[rel]] or order
+    return chosen
 
 
 def _is_noise(rel: str) -> bool:

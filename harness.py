@@ -300,6 +300,62 @@ async def _run_digest(session: Any, deadline: float) -> tuple[str | None, str]:
     return None, "unavailable"
 
 
+def rank_regressed(before: Any, after: Any) -> bool:
+    """Compares verification ranks lexicographically.
+
+    Args:
+      before: Rank list captured before repair.
+      after: Rank list captured after repair.
+
+    Returns:
+      `True` when `after` is missing, malformed or lexicographically lower than
+      `before`; equal or better ranks survive.
+    """
+    try:
+        old = [int(value) for value in before]
+        new = [int(value) for value in after]
+    except (TypeError, ValueError):
+        return True
+    if not old or not new or len(new) != len(old):
+        return True
+    return new < old
+
+
+def build_repair_query(query: str, coverage: dict[str, Any]) -> str:
+    """Appends the confirmed coverage defects to an A1 query for one repair.
+
+    Args:
+      query: Initial A1 query text, kept verbatim at the start.
+      coverage: `verify_coverage` view carrying the rank and confirmed defects.
+
+    Returns:
+      The repair query naming only the confirmed defects and its constraints.
+    """
+    defects = [
+        {
+            "bound": str(item.get("bound", "")),
+            "code": str(item.get("code", "")),
+            "target": str(item.get("target", "")),
+            "message": str(item.get("message", "")),
+        }
+        for item in coverage.get("defects", [])
+        if isinstance(item, dict) and item.get("status") == "CONFIRMED_DEFECT"
+    ]
+    payload = json.dumps(
+        {"rank": coverage.get("rank"), "defects": defects},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return (
+        f"{query}\n\n"
+        "## Focused gate repair\n"
+        "The deterministic gate confirmed the defects below. Repair only these "
+        "defects while preserving every valid deliverable. Do not repeat any "
+        "non-idempotent MCP action. Finish with a brief summary of the changes.\n"
+        f"{payload}"
+    )
+
+
 async def prepare_query(
     session: Any,
     instruction: str,

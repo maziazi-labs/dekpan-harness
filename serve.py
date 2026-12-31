@@ -553,6 +553,7 @@ class TokenLedger:
         self.spent = 0
         self.reserved = 0
         self.reported = 0
+        self.brake: str | None = None
         self._lock = threading.Lock()
 
     @property
@@ -570,8 +571,10 @@ class TokenLedger:
         with self._lock:
             committed = self.spent + self.reserved
             if committed >= HARD_TOKEN_CAP:
+                self.brake = "hard"
                 return "hard"
             if self.exploration and committed >= EXPLORATION_TOKEN_CAP:
+                self.brake = "exploration"
                 return "exploration"
             self.reserved += estimate
             return None
@@ -1080,6 +1083,49 @@ def gate_repair_enabled() -> bool:
     return os.environ.get("ENABLE_GATE_REPAIR") == "1"
 
 
+REPAIR_MIN_SECONDS = 120
+REPAIR_MIN_TOKENS = 5_000_000
+PRE_GATE_LABEL = "pre_gate"
+
+
+def repair_budget_ok(seconds_left: Any, tokens_left: Any) -> bool:
+    """Returns whether the remaining task budget allows one repair run.
+
+    Equality passes and one unit below either threshold fails.
+    """
+    if isinstance(seconds_left, bool) or not isinstance(seconds_left, (int, float)):
+        return False
+    if isinstance(tokens_left, bool) or not isinstance(tokens_left, (int, float)):
+        return False
+    return seconds_left >= REPAIR_MIN_SECONDS and tokens_left >= REPAIR_MIN_TOKENS
+
+
+def repair_seconds_left(session: Any, total: float | None, started: float) -> float:
+    """Returns remaining task seconds, using `session.time_left` when present."""
+    getter = getattr(session, "time_left", None)
+    if callable(getter):
+        try:
+            value = getter()
+        except Exception:  # noqa: BLE001 - fall back to the local budget clock
+            value = None
+        if not isinstance(value, bool) and isinstance(value, (int, float)):
+            return float(value)
+    if total is None:
+        return float("inf")
+    return float(total) - (time.monotonic() - started)
+
+
+def repair_allowed(
+    session: Any, ledger: TokenLedger, total: float | None, started: float
+) -> bool:
+    """Checks ENABLE_GATE_REPAIR plus the time and token thresholds."""
+    if not gate_repair_enabled():
+        return False
+    seconds = repair_seconds_left(session, total, started)
+    tokens = HARD_TOKEN_CAP - ledger.total
+    return repair_budget_ok(seconds, tokens)
+
+
 def plan_budget(total: float | None, start: float | None = None) -> Budget:
     """Splits total task seconds T into stop, digest, gate and deadline.
 
@@ -1336,6 +1382,250 @@ def _has_tool_calls(body: bytes, content_type: str, wire: str) -> bool:
     return False
 
 
+def _gate_command(subcommand: str, instruction: str, workdir: str) -> str:
+    payload = base64.b64encode(instruction.encode("utf-8")).decode("ascii")
+    instruction_path = f"{harness.WORK_DIR}/instruction.md"
+    return (
+        f"mkdir -p {shlex.quote(harness.WORK_DIR)} && "
+        f"printf %s {shlex.quote(payload)} | base64 -d > "
+        f"{shlex.quote(instruction_path)} && "
+        f"python3 {shlex.quote(harness.HELPER_PATH)} {subcommand} "
+        f"--instruction-file {shlex.quote(instruction_path)} "
+        f"--source {shlex.quote(workdir)} "
+        f"--tools-dir {shlex.quote(harness.TOOLS_DIR)}"
+    )
+
+
+def _snapshot_command(label: str, workdir: str, action: str = "save") -> str:
+    return (
+        f"python3 {shlex.quote(harness.HELPER_PATH)} snapshot {action} "
+        f"{shlex.quote(label)} --source {shlex.quote(workdir)} "
+        f"--tools-dir {shlex.quote(harness.TOOLS_DIR)} "
+        f"--snapshots-dir {shlex.quote(GUARD_SNAPSHOTS_DIR)}"
+    )
+
+
+async def _exec_view(
+    session: Any, command: str, timeout_sec: int = 60
+) -> dict[str, Any] | None:
+    try:
+        result = await session.exec(command, timeout_sec=timeout_sec)
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+        raise
+    except Exception:  # noqa: BLE001 - a failed check degrades to no repair
+        return None
+    if not isinstance(result, dict) or result.get("ok") is False:
+        return None
+    if result.get("timed_out") or result.get("exit_code") not in (0, None):
+        return None
+    view = _last_json_object(_exec_output(result))
+    return view if isinstance(view, dict) else None
+
+
+def _view_rank(view: Any) -> list[int] | None:
+    if not isinstance(view, dict) or not isinstance(view.get("rank"), list):
+        return None
+    rank = view["rank"]
+    if not rank or any(
+        isinstance(value, bool) or not isinstance(value, int) for value in rank
+    ):
+        return None
+    return [int(value) for value in rank]
+
+
+def _confirmed_defects(view: Any) -> list[dict[str, Any]]:
+    if not isinstance(view, dict) or not isinstance(view.get("defects"), list):
+        return []
+    return [
+        defect
+        for defect in view["defects"]
+        if isinstance(defect, dict) and defect.get("status") == "CONFIRMED_DEFECT"
+    ]
+
+
+def _deliverables(view: Any) -> list[str]:
+    if not isinstance(view, dict):
+        return []
+    gate = view.get("file_gate")
+    source = gate if isinstance(gate, dict) else view
+    targets = source.get("targets")
+    paths: list[str] = []
+    if isinstance(targets, list):
+        for target in targets:
+            if not isinstance(target, dict):
+                continue
+            path = target.get("path")
+            if (
+                isinstance(path, str)
+                and path
+                and target.get("status") == "ok"
+                and path not in paths
+            ):
+                paths.append(path)
+    return sorted(paths)
+
+
+def _has_outstanding_mcp(defects: Any) -> bool:
+    return any(
+        isinstance(defect, dict) and defect.get("code") == "mcp_evidence"
+        for defect in defects or []
+    )
+
+
+_MCP_SAFE_METHODS = frozenset(
+    {
+        "initialize",
+        "ping",
+        "tools/list",
+        "resources/list",
+        "resources/templates/list",
+        "prompts/list",
+        "resources/read",
+        "completion/complete",
+        "logging/setLevel",
+        "roots/list",
+    }
+)
+_MCP_SAFE_TOOL_HEADS = frozenset(
+    {
+        "get",
+        "list",
+        "read",
+        "search",
+        "query",
+        "fetch",
+        "describe",
+        "lookup",
+        "find",
+        "retrieve",
+        "count",
+        "inspect",
+        "preview",
+        "show",
+        "stat",
+        "ping",
+        "health",
+        "whoami",
+    }
+)
+
+
+def _mcp_tool_is_mutation(name: Any) -> bool:
+    if not isinstance(name, str) or not name.strip():
+        return True
+    normalized = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return normalized.split("_", 1)[0] not in _MCP_SAFE_TOOL_HEADS
+
+
+def _mcp_fingerprints(fields: dict[str, Any]) -> list[str]:
+    http_method = str(fields.get("method") or "GET").upper()
+    if http_method in ("GET", "HEAD", "OPTIONS"):
+        return []
+    url = str(fields.get("url") or "")
+    body = b""
+    raw = fields.get("body_b64")
+    if isinstance(raw, str):
+        with contextlib.suppress(Exception):
+            body = base64.b64decode(raw, validate=True)
+    try:
+        payload = json.loads(body) if body else None
+    except ValueError:
+        payload = None
+    if payload is None:
+        return [f"{url}|{http_method}|raw|{hashlib.sha256(body).hexdigest()}"]
+    items = payload if isinstance(payload, list) else [payload]
+    fingerprints: list[str] = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("method"):
+            digest = hashlib.sha256(body).hexdigest()
+            fingerprints.append(f"{url}|{http_method}|raw|{digest}")
+            continue
+        rpc = str(item["method"])
+        if rpc in _MCP_SAFE_METHODS or rpc.startswith("notifications/"):
+            continue
+        params = item.get("params")
+        if rpc == "tools/call":
+            name = params.get("name") if isinstance(params, dict) else None
+            if not _mcp_tool_is_mutation(name):
+                continue
+        canonical = {
+            "method": rpc,
+            "params": params if isinstance(params, dict) else {},
+        }
+        encoded = json.dumps(
+            canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        fingerprints.append(f"{url}|{http_method}|{encoded}")
+    return fingerprints
+
+
+class MCPMutationGuard:
+    """Denies duplicate or unconfirmed non-idempotent MCP mutations."""
+
+    def __init__(self, session: Any):
+        self.session = session
+        self.phase = "exploration"
+        self.outstanding = False
+        self.executed: set[str] = set()
+        self.repair_mutations = 0
+        self.denied: list[str] = []
+        self._installed = False
+
+    def install(self) -> None:
+        request = getattr(self.session, "request", None)
+        if not callable(request) or self._installed:
+            return
+
+        async def guarded(kind: str, **fields: Any) -> dict[str, Any]:
+            denial = self._denial(kind, fields)
+            if denial is not None:
+                self.denied.append(denial)
+                return {"ok": False, "error": denial}
+            return await request(kind, **fields)
+
+        self.session.request = guarded
+        self._installed = True
+
+    def _denial(self, kind: str, fields: dict[str, Any]) -> str | None:
+        if kind != "http":
+            return None
+        fingerprints = _mcp_fingerprints(fields)
+        if any(fingerprint in self.executed for fingerprint in fingerprints):
+            return "harness: duplicate non-idempotent MCP mutation denied"
+        if (
+            self.phase == "repair"
+            and fingerprints
+            and (not self.outstanding or self.repair_mutations)
+        ):
+            return (
+                "harness: non-idempotent MCP mutation denied without a "
+                "confirmed outstanding action"
+            )
+        self.executed.update(fingerprints)
+        if self.phase == "repair" and fingerprints:
+            self.repair_mutations += 1
+        return None
+
+
+def _structured_final(
+    status: str,
+    reason: str,
+    answer: str,
+    *,
+    deliverables: Any = None,
+    repair: dict[str, Any] | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "status": status,
+        "reason": reason,
+        "answer": answer,
+        "deliverables": list(deliverables or []),
+    }
+    if repair is not None:
+        payload["repair"] = repair
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
 class LoopGuard:
     """Detects repeated results and stops a loop with one in-band intervention."""
 
@@ -1470,25 +1760,10 @@ class LoopGuard:
 
     def _gate_command(self) -> str:
         instruction = getattr(self.session, "instruction", "") or ""
-        payload = base64.b64encode(instruction.encode("utf-8")).decode("ascii")
-        instruction_path = f"{harness.WORK_DIR}/instruction.md"
-        return (
-            f"mkdir -p {shlex.quote(harness.WORK_DIR)} && "
-            f"printf %s {shlex.quote(payload)} | base64 -d > "
-            f"{shlex.quote(instruction_path)} && "
-            f"python3 {shlex.quote(harness.HELPER_PATH)} file_gate "
-            f"--instruction-file {shlex.quote(instruction_path)} "
-            f"--source {shlex.quote(self.workdir)} "
-            f"--tools-dir {shlex.quote(harness.TOOLS_DIR)}"
-        )
+        return _gate_command("file_gate", instruction, self.workdir)
 
     def _snapshot_command(self) -> str:
-        return (
-            f"python3 {shlex.quote(harness.HELPER_PATH)} snapshot save "
-            f"{LAST_VALID_LABEL} --source {shlex.quote(self.workdir)} "
-            f"--tools-dir {shlex.quote(harness.TOOLS_DIR)} "
-            f"--snapshots-dir {GUARD_SNAPSHOTS_DIR}"
-        )
+        return _snapshot_command(LAST_VALID_LABEL, self.workdir)
 
     async def _exec(self, command: str, timeout_sec: int) -> dict[str, Any] | None:
         try:
@@ -1533,12 +1808,7 @@ class LoopGuard:
         """Restores last_valid when a passing gate saved one."""
         if not self.last_valid:
             return False
-        command = (
-            f"python3 {shlex.quote(harness.HELPER_PATH)} snapshot restore "
-            f"{LAST_VALID_LABEL} --source {shlex.quote(self.workdir)} "
-            f"--tools-dir {shlex.quote(harness.TOOLS_DIR)} "
-            f"--snapshots-dir {GUARD_SNAPSHOTS_DIR}"
-        )
+        command = _snapshot_command(LAST_VALID_LABEL, self.workdir, "restore")
         result = await self._exec(command, 120)
         view = _last_json_object(_exec_output(result))
         restored = bool(
@@ -1897,14 +2167,22 @@ async def _run_hermes(
     return taskbridge.Finished(code, "\n".join(err), stopped)
 
 
+async def _restore_pre_gate(session: Any, workdir: str) -> bool:
+    view = await _exec_view(
+        session, _snapshot_command(PRE_GATE_LABEL, workdir, "restore"), 120
+    )
+    return isinstance(view, dict) and view.get("verified") is True
+
+
 async def solve(session: taskbridge.Session) -> str:
-    """Runs Hermes on the task session and returns the final answer.
+    """Runs Hermes and, when enabled, at most one bounded gate repair.
 
     Args:
       session: The active task session.
 
     Returns:
-      The final message produced by Hermes.
+      The final message produced by Hermes, or a structured JSON result when
+      `ENABLE_GATE_REPAIR=1`.
     """
     started = time.monotonic()
     profile = task_profile(session.instruction)
@@ -1914,98 +2192,262 @@ async def solve(session: taskbridge.Session) -> str:
         total = None
     budget = plan_budget(total, started)
     throttle_task_io(session)
+    mcp_guard = MCPMutationGuard(session)
+    mcp_guard.install()
     events = Events(session)
+    final_events = events
     done = taskbridge.Finished(-1, "")
+    final_done = done
     cancelled = False
     guard: LoopGuard | None = None
+    final_guard: LoopGuard | None = None
+    model_relay: ModelRelay | None = None
+    repair_info: dict[str, Any] = {
+        "attempted": False,
+        "snapshot": False,
+        "accepted": None,
+        "rolled_back": False,
+        "rank_before": None,
+        "rank_after": None,
+        "reason": None,
+    }
+    deliverables: list[str] = []
+    original_message = ""
+    workdir = getattr(session, "workdir", None) or "/app"
+    instruction = getattr(session, "instruction", "") or ""
     try:
         with tempfile.TemporaryDirectory(
             prefix="hermes-", ignore_cleanup_errors=True
         ) as scratch:
-            home = pathlib.Path(scratch)
-            shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
-            # hermes saves long command output to a local file and points the model at
-            # it, but the model's file tools read the task container. A file at that
-            # directory's path turns this off.
-            (home / "cache").mkdir()
-            (home / "cache" / "terminal-output").touch()
-            guard = LoopGuard(session, home / GUARD_NOTES_DIRNAME)
-            events.guard = guard
-            query = home / "task.md"
-            query.write_text(
-                await harness.prepare_query(
-                    session,
-                    session.instruction,
-                    profile,
-                    digest_seconds=budget.digest,
-                )
+            root = pathlib.Path(scratch)
+            query_text = await harness.prepare_query(
+                session,
+                session.instruction,
+                profile,
+                digest_seconds=budget.digest,
             )
-            with ModelRelay(session, profile, guard=guard) as model_relay:
-                provider, model, model_env = model_provider(model_relay)
+            with ModelRelay(session, profile, guard=None) as model_relay:
                 async with taskbridge.Relay(session) as relay:
-                    # written as JSON, which is valid YAML, so serve.py does not need PyYAML
-                    (home / "config.yaml").write_text(
-                        json.dumps(
-                            hermes_config(session, relay, model, model_relay),
-                            indent=2,
+
+                    async def run_once(
+                        name: str, text: str, deadline: float | None, prefix: str
+                    ) -> tuple[taskbridge.Finished, Events, LoopGuard]:
+                        home = root / name
+                        shutil.copytree(
+                            HERE / "task_env", home / "plugins" / "task_env"
                         )
+                        # hermes saves long command output to a local file and
+                        # points the model at it, but the model's file tools read
+                        # the task container. A file at that path turns this off.
+                        (home / "cache").mkdir()
+                        (home / "cache" / "terminal-output").touch()
+                        run_guard = LoopGuard(session, home / GUARD_NOTES_DIRNAME)
+                        run_events = Events(session)
+                        run_events.guard = run_guard
+                        model_relay.guard = run_guard
+                        query = home / "task.md"
+                        query.write_text(text)
+                        provider, model, model_env = model_provider(model_relay)
+                        # written as JSON, which is valid YAML, so no PyYAML
+                        (home / "config.yaml").write_text(
+                            json.dumps(
+                                hermes_config(session, relay, model, model_relay),
+                                indent=2,
+                            )
+                        )
+                        env = {
+                            k: v
+                            for k, v in relay.env().items()
+                            if not k.startswith(SENSITIVE_ENV_PREFIXES)
+                        }
+                        env.update(
+                            model_env,
+                            **TIMEOUT_ENV,
+                            HERMES_HOME=str(home),
+                            TERMINAL_ENV="task",
+                            TERMINAL_CWD=session.workdir,
+                            TASK_WORKDIR=session.workdir,
+                            TASKBRIDGE_DIR=str(HERE),
+                            HARNESS_GUARD_NOTES_DIR=str(run_guard.notes_dir),
+                            NO_COLOR="1",
+                            TERM="dumb",
+                        )
+                        argv = [
+                            HERMES,
+                            "--yolo",
+                            "chat",
+                            "--query-file",
+                            str(query),
+                            "--format",
+                            "stream-json",
+                            "--model",
+                            os.environ["MODEL_NAME"],
+                            "--provider",
+                            provider,
+                            "--ignore-rules",
+                            "--source",
+                            "tool",
+                        ]
+                        if deadline is not None:
+                            left = deadline - time.monotonic()
+                            argv += ["--run-budget", str(run_budget(left))]
+                        finished = await _run_hermes(
+                            argv,
+                            session,
+                            env=env,
+                            cwd=str(home),
+                            on_line=run_events.on_line,
+                            deadline=deadline,
+                            log_prefix=prefix,
+                            stop_event=run_guard.stop_event,
+                        )
+                        return finished, run_events, run_guard
+
+                    done, events, guard = await run_once(
+                        "exploration", query_text, budget.deadline, "hermes: "
                     )
-                    # hermes would pick up OPENAI_* on its own; it gets only the relay
-                    # token under the names its config reads
-                    env = {
-                        k: v
-                        for k, v in relay.env().items()
-                        if not k.startswith(SENSITIVE_ENV_PREFIXES)
-                    }
-                    env.update(
-                        model_env,
-                        **TIMEOUT_ENV,
-                        HERMES_HOME=str(home),
-                        TERMINAL_ENV="task",
-                        TERMINAL_CWD=session.workdir,
-                        TASK_WORKDIR=session.workdir,
-                        TASKBRIDGE_DIR=str(HERE),
-                        HARNESS_GUARD_NOTES_DIR=str(guard.notes_dir),
-                        NO_COLOR="1",
-                        TERM="dumb",
-                    )
-                    argv = [
-                        HERMES,
-                        "--yolo",
-                        "chat",
-                        "--query-file",
-                        str(query),
-                        "--format",
-                        "stream-json",
-                        "--model",
-                        os.environ["MODEL_NAME"],
-                        "--provider",
-                        provider,
-                        "--ignore-rules",
-                        "--source",
-                        "tool",
-                    ]
-                    if budget.deadline is not None:
-                        left = budget.deadline - time.monotonic()
-                        argv += ["--run-budget", str(run_budget(left))]
-                    done = await _run_hermes(
-                        argv,
-                        session,
-                        env=env,
-                        cwd=str(home),
-                        on_line=events.on_line,
-                        deadline=budget.deadline,
-                        log_prefix="hermes: ",
-                        stop_event=guard.stop_event,
-                    )
+                    final_done, final_events, final_guard = done, events, guard
+                    # restore the exploration last_valid state before pre_gate so
+                    # rollback lands on the final exploration state, not earlier bytes
+                    if guard.terminated and not cancelled:
+                        with contextlib.suppress(Exception):
+                            await guard.restore()
+                    original_message = events.answer or session.final_message
+                    if repair_allowed(session, model_relay.ledger, total, started):
+                        saved = await _exec_view(
+                            session, _snapshot_command(PRE_GATE_LABEL, workdir), 120
+                        )
+                        if (
+                            isinstance(saved, dict)
+                            and saved.get("label") == PRE_GATE_LABEL
+                        ):
+                            repair_info["snapshot"] = True
+                            gate_view = await _exec_view(
+                                session,
+                                _gate_command("file_gate", instruction, workdir),
+                                90,
+                            )
+                            cover = await _exec_view(
+                                session,
+                                _gate_command("verify_coverage", instruction, workdir),
+                                120,
+                            )
+                            rank_before = _view_rank(cover)
+                            defects = _confirmed_defects(cover)
+                            deliverables = _deliverables(cover or gate_view)
+                            repair_info["rank_before"] = rank_before
+                            if (
+                                gate_view is not None
+                                and cover is not None
+                                and rank_before is not None
+                                and defects
+                            ):
+                                repair_info["attempted"] = True
+                                model_relay.ledger.exploration = False
+                                mcp_guard.phase = "repair"
+                                mcp_guard.outstanding = (
+                                    _has_outstanding_mcp(defects)
+                                    and not mcp_guard.executed
+                                )
+                                repair_query = harness.build_repair_query(
+                                    query_text, cover
+                                )
+                                repair_deadline = (
+                                    None
+                                    if budget.deadline is None
+                                    else budget.deadline + budget.gate
+                                )
+                                try:
+                                    (
+                                        done_after,
+                                        events_after,
+                                        guard_after,
+                                    ) = await run_once(
+                                        "repair",
+                                        repair_query,
+                                        repair_deadline,
+                                        "hermes repair: ",
+                                    )
+                                except (taskbridge.Cancelled, asyncio.CancelledError):
+                                    restored = await _restore_pre_gate(session, workdir)
+                                    repair_info["accepted"] = False
+                                    repair_info["rolled_back"] = restored
+                                    repair_info["reason"] = "cancelled"
+                                    session.final_message = original_message
+                                    raise
+                                final_done = done_after
+                                final_events = events_after
+                                final_guard = guard_after
+                                repair_message = (
+                                    events_after.answer
+                                    or "".join(events_after.tail).strip()
+                                )
+                                if guard_after.terminated and not cancelled:
+                                    with contextlib.suppress(Exception):
+                                        await guard_after.restore()
+                                gate_after = await _exec_view(
+                                    session,
+                                    _gate_command("file_gate", instruction, workdir),
+                                    90,
+                                )
+                                cover_after = await _exec_view(
+                                    session,
+                                    _gate_command(
+                                        "verify_coverage", instruction, workdir
+                                    ),
+                                    120,
+                                )
+                                rank_after = _view_rank(cover_after)
+                                repair_info["rank_after"] = rank_after
+                                verified = (
+                                    gate_after is not None
+                                    and cover_after is not None
+                                    and rank_after is not None
+                                )
+                                regressed = not verified or harness.rank_regressed(
+                                    rank_before, rank_after
+                                )
+                                if regressed:
+                                    restored = await _restore_pre_gate(session, workdir)
+                                    repair_info["accepted"] = False
+                                    repair_info["rolled_back"] = restored
+                                    repair_info["reason"] = (
+                                        "failed verification"
+                                        if not verified
+                                        else "rank regression"
+                                    )
+                                    session.final_message = original_message
+                                else:
+                                    repair_info["accepted"] = True
+                                    repair_info["reason"] = "rank preserved"
+                                    deliverables = _deliverables(
+                                        cover_after or gate_after
+                                    )
+                                    events = events_after
+                                    if repair_message:
+                                        session.final_message = repair_message
+                                    else:
+                                        repair_message = (
+                                            "gate repair accepted with deliverables: "
+                                            + ", ".join(deliverables)
+                                            if deliverables
+                                            else "gate repair accepted"
+                                        )
+                                        session.final_message = repair_message
+                                        repair_info["reason"] = (
+                                            "rank preserved; final message "
+                                            "derived from deliverables"
+                                        )
     except (taskbridge.Cancelled, asyncio.CancelledError):
         cancelled = True
-    if guard is not None and guard.terminated and not cancelled:
-        with contextlib.suppress(Exception):
-            await guard.restore()
-    tokens = events.result.get("tokens")
+    tokens = final_events.result.get("tokens")
     # attempts the relay already reported are charged once, never again here
-    if isinstance(tokens, dict) and tokens and not model_relay.ledger.reported:
+    if (
+        isinstance(tokens, dict)
+        and tokens
+        and model_relay is not None
+        and not model_relay.ledger.reported
+    ):
         n = {k: v for k, v in tokens.items() if isinstance(v, int)}
         # input_tokens counts cached prompt tokens too
         read = n.get("cache_read", 0)
@@ -2017,14 +2459,45 @@ async def solve(session: taskbridge.Session) -> str:
                 input_tokens=n.get("input", 0) + read + n.get("cache_write", 0),
             )
     answer = events.answer or session.final_message
+    if not gate_repair_enabled():
+        if cancelled:
+            return answer or "hermes stopped before its time budget."
+        if guard is not None and guard.terminated:
+            return (
+                answer
+                or f"hermes stopped by the loop guard ({guard.reason}) "
+                "without a final answer."
+            )
+        return answer or f"hermes exited with code {done.code} without a final answer."
     if cancelled:
-        return answer or "hermes stopped before its time budget."
-    if guard is not None and guard.terminated:
-        return (
-            answer
-            or f"hermes stopped by the loop guard ({guard.reason}) without a final answer."
-        )
-    return answer or f"hermes exited with code {done.code} without a final answer."
+        status, reason = "cancelled", "cancelled"
+    elif model_relay is not None and model_relay.ledger.brake == "hard":
+        status, reason = "token_brake", "hard token cap reached"
+    elif final_guard is not None and final_guard.terminated:
+        status, reason = "loop", final_guard.reason
+    elif model_relay is not None and model_relay.ledger.brake == "exploration":
+        status, reason = "token_brake", "exploration token cap reached"
+    else:
+        status, reason = "success", "completed"
+    if not answer:
+        if cancelled:
+            answer = "hermes stopped before its time budget."
+        elif final_guard is not None and final_guard.terminated:
+            answer = (
+                f"hermes stopped by the loop guard ({final_guard.reason}) "
+                "without a final answer."
+            )
+        else:
+            answer = (
+                f"hermes exited with code {final_done.code} without a final answer."
+            )
+    return _structured_final(
+        status,
+        reason,
+        answer,
+        deliverables=deliverables,
+        repair=repair_info,
+    )
 
 
 if __name__ == "__main__":

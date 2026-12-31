@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -28,6 +29,7 @@ TOOLS_DIR = Path("/tmp/_ple_tools")
 SNAPSHOTS_DIR = Path("/tmp/_ple_snapshots")
 APP_ROOT = Path("/app")
 SNAPSHOT_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+REGISTER_NAME = "register.json"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 PARSE_TIMEOUT_SEC = 10.0
 
@@ -38,6 +40,8 @@ MAX_TABLES_BYTES = 20 * 1024
 MAX_CAD_BYTES = 10 * 1024
 MAX_CONFLICTS_BYTES = 20 * 1024
 MAX_LOOKUP_BYTES = 12 * 1024
+MAX_REGISTER_BYTES = 16 * 1024
+MAX_REGISTER_INPUT_BYTES = 512 * 1024
 MAX_TABLE_ROWS = 50
 MAX_TABLE_COLS = 20
 MAX_CONFLICT_ENTRIES = 150
@@ -1431,6 +1435,220 @@ def snapshot_restore(
     }
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite number: {token}")
+
+
+def _register_text(value: Any, label: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"register {label} must be a string")
+    if not value.strip():
+        raise ValueError(f"register {label} must be a non-empty string")
+    return value
+
+
+def _register_number(value: Any, label: str) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"register {label} must be a number")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"register {label} must be finite")
+    return value
+
+
+def _register_artifact(value: Any, app_root: Path, label: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"register {label} must be a path string")
+    rel = _safe_rel(value)
+    _safe_path(app_root, rel)
+    return rel
+
+
+def _validate_register(data: Any, app_root: Path) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise TypeError("register must be a JSON object")
+    if "expected_artifact" not in data:
+        raise ValueError("register expected_artifact is required")
+    raw_artifact = data["expected_artifact"]
+    expected_artifact: str | list[str]
+    if isinstance(raw_artifact, str):
+        expected_artifact = _register_artifact(
+            raw_artifact, app_root, "expected_artifact"
+        )
+    elif isinstance(raw_artifact, list):
+        if not raw_artifact:
+            raise ValueError("register expected_artifact must not be empty")
+        expected_artifact = [
+            _register_artifact(item, app_root, f"expected_artifact[{index}]")
+            for index, item in enumerate(raw_artifact)
+        ]
+    else:
+        raise TypeError(
+            "register expected_artifact must be a path string or non-empty list"
+        )
+    raw_tokens = data.get("verify_tokens", [])
+    if not isinstance(raw_tokens, list):
+        raise TypeError("register verify_tokens must be a list")
+    verify_tokens = [
+        _register_text(item, f"verify_tokens[{index}]")
+        for index, item in enumerate(raw_tokens)
+    ]
+    raw_numbers = data.get("verify_numbers", [])
+    if not isinstance(raw_numbers, list):
+        raise TypeError("register verify_numbers must be a list")
+    verify_numbers: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_numbers):
+        if not isinstance(item, dict):
+            raise TypeError(f"register verify_numbers[{index}] must be an object")
+        if any(key not in item for key in ("val", "unit", "rel_tol")):
+            raise ValueError(
+                f"register verify_numbers[{index}] requires val, unit and rel_tol"
+            )
+        val = _register_number(item["val"], f"verify_numbers[{index}].val")
+        unit = _register_text(item["unit"], f"verify_numbers[{index}].unit")
+        rel_tol = _register_number(item["rel_tol"], f"verify_numbers[{index}].rel_tol")
+        if rel_tol < 0:
+            raise ValueError(
+                f"register verify_numbers[{index}].rel_tol must be nonnegative"
+            )
+        verify_numbers.append({"val": val, "unit": unit, "rel_tol": rel_tol})
+    raw_conflicts = data.get("conflict_ids", [])
+    if not isinstance(raw_conflicts, list):
+        raise TypeError("register conflict_ids must be a list")
+    conflict_ids = [
+        _register_text(item, f"conflict_ids[{index}]")
+        for index, item in enumerate(raw_conflicts)
+    ]
+    return {
+        "expected_artifact": expected_artifact,
+        "verify_tokens": verify_tokens,
+        "verify_numbers": verify_numbers,
+        "conflict_ids": conflict_ids,
+    }
+
+
+def _read_register(path: Path, app_root: Path) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ValueError(f"register is a symlink: {path}")
+    if not path.is_file():
+        raise ValueError(f"register is not a regular file: {path}")
+    try:
+        if path.stat().st_size > MAX_REGISTER_INPUT_BYTES:
+            raise ValueError(f"register exceeds {MAX_REGISTER_INPUT_BYTES} bytes")
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"register unreadable: {_short(exc)}") from exc
+    try:
+        text = raw.decode("utf-8")
+        data = json.loads(text, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"malformed register JSON: {_short(exc)}") from exc
+    return _validate_register(data, app_root)
+
+
+def _fit_register_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    limit = MAX_REGISTER_BYTES - 1
+    list_keys = (
+        "expected_artifact",
+        "verify_tokens",
+        "verify_numbers",
+        "conflict_ids",
+    )
+    while len(_dumps(summary).encode("utf-8")) > limit:
+        candidates = [
+            key
+            for key in list_keys
+            if isinstance(summary.get(key), list) and summary[key]
+        ]
+        if candidates:
+            target = max(
+                candidates,
+                key=lambda key: len(_dumps(summary[key]).encode("utf-8")),
+            )
+            summary[target].pop()
+            summary["truncated"] = True
+            continue
+        strings = [
+            key
+            for key in ("source", "backup", "expected_artifact")
+            if isinstance(summary.get(key), str) and len(summary[key]) > 32
+        ]
+        if strings:
+            target = max(strings, key=lambda key: len(summary[key]))
+            summary[target] = summary[target][: len(summary[target]) // 2]
+            summary["truncated"] = True
+            continue
+        break
+    return summary
+
+
+def lock_register(
+    source: str | os.PathLike[str] | None = None,
+    tools_dir: str | os.PathLike[str] = TOOLS_DIR,
+    app_root: str | os.PathLike[str] = APP_ROOT,
+) -> dict[str, Any]:
+    """Validate register.json, lock it read-only and keep a tools-side backup."""
+    app = Path(app_root)
+    tools = Path(tools_dir)
+    src = Path(source) if source is not None else app / REGISTER_NAME
+    backup = tools / REGISTER_NAME
+    if src.is_symlink():
+        raise ValueError(f"register is a symlink: {src}")
+    if not src.exists():
+        return {
+            "locked": False,
+            "missing": True,
+            "source": _clip_text(str(src), 512),
+            "backup": _clip_text(str(backup), 512),
+        }
+    register = _read_register(src, app)
+    payload = (_dumps(register) + "\n").encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    tools.mkdir(parents=True, exist_ok=True)
+    temp = tools / f".{REGISTER_NAME}.tmp"
+    if temp.is_symlink() or temp.exists():
+        temp.unlink()
+    try:
+        temp.write_bytes(payload)
+        os.chmod(temp, 0o444)
+        os.replace(temp, backup)
+        os.chmod(src, 0o444)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
+    summary: dict[str, Any] = {
+        "locked": True,
+        "missing": False,
+        "mode": "0444",
+        "source": str(src),
+        "backup": str(backup),
+        "sha256": digest,
+        "expected_artifact": register["expected_artifact"],
+        "verify_tokens": list(register["verify_tokens"]),
+        "verify_numbers": [dict(item) for item in register["verify_numbers"]],
+        "conflict_ids": list(register["conflict_ids"]),
+        "counts": {
+            "verify_tokens": len(register["verify_tokens"]),
+            "verify_numbers": len(register["verify_numbers"]),
+            "conflict_ids": len(register["conflict_ids"]),
+        },
+        "truncated": False,
+    }
+    return _fit_register_summary(summary)
+
+
+def load_register(
+    tools_dir: str | os.PathLike[str] = TOOLS_DIR,
+    app_root: str | os.PathLike[str] = APP_ROOT,
+) -> dict[str, Any] | None:
+    """Return the validated tools-side register, or None when it is missing."""
+    path = Path(tools_dir) / REGISTER_NAME
+    if path.is_symlink():
+        raise ValueError(f"register backup is a symlink: {path}")
+    if not path.exists():
+        return None
+    return _read_register(path, Path(app_root))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1463,6 +1681,12 @@ def main(argv: list[str] | None = None) -> int:
     restore_command.add_argument("--source", default=None)
     restore_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
     restore_command.add_argument("--snapshots-dir", default=str(SNAPSHOTS_DIR))
+    lock_command = commands.add_parser(
+        "lock-register", help="validate, back up and lock register.json"
+    )
+    lock_command.add_argument("register", nargs="?", default=None)
+    lock_command.add_argument("--app-root", default=str(APP_ROOT))
+    lock_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
     args = parser.parse_args(argv)
     try:
         if args.command == "render_crop":
@@ -1478,6 +1702,8 @@ def main(argv: list[str] | None = None) -> int:
                 top_k=args.top_k,
                 examples=args.examples,
             )
+        elif args.command == "lock-register":
+            view = lock_register(args.register, args.tools_dir, args.app_root)
         elif args.snapshot_command == "save":
             view = snapshot_save(
                 args.label, args.source, args.tools_dir, args.snapshots_dir

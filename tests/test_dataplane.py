@@ -8,6 +8,7 @@ import math
 import os
 import shlex
 import struct
+import stat
 import subprocess
 import sys
 import time
@@ -1409,3 +1410,290 @@ def test_snapshot_restore_rejects_baseline_file_blocking_restored_directory(tmp_
     assert hash_files(source) == mutated
     assert (source / "orphan.txt").exists()
     assert not (snapshots / "_originals" / "pre_gate").exists()
+
+
+def run_lock_register(source, tools, app_root):
+    command = [
+        sys.executable,
+        str(SCRIPT),
+        "lock-register",
+        "--tools-dir",
+        str(tools),
+        "--app-root",
+        str(app_root),
+    ]
+    if source is not None:
+        command.insert(3, str(source))
+    return subprocess.run(command, capture_output=True, check=False)
+
+
+def test_lock_register_validates_backs_up_and_locks_readonly(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "out").mkdir()
+    source = app / "register.json"
+    register = {
+        "expected_artifact": "out/report.xlsx",
+        "verify_tokens": ["R-14", "door width 900 mm"],
+        "verify_numbers": [
+            {"val": 1000, "unit": "W", "rel_tol": 0},
+            {"val": 1.5, "unit": "m", "rel_tol": 0.02},
+        ],
+        "conflict_ids": ["conflict-abc123def456"],
+    }
+    source.write_text(json.dumps(register))
+    assert stat.S_IMODE(source.stat().st_mode) != 0o444
+    tools = tmp_path / "tools"
+
+    result = run_lock_register(source, tools, app)
+
+    assert result.returncode == 0, result.stderr.decode()
+    assert b"Traceback" not in result.stderr
+    assert len(result.stdout) <= dataplane.MAX_REGISTER_BYTES
+    summary = json.loads(result.stdout)
+    assert summary["locked"] is True
+    assert summary["missing"] is False
+    assert summary["mode"] == "0444"
+    assert summary["expected_artifact"] == "out/report.xlsx"
+    assert summary["verify_tokens"] == register["verify_tokens"]
+    assert summary["verify_numbers"] == register["verify_numbers"]
+    assert summary["conflict_ids"] == register["conflict_ids"]
+    assert summary["counts"] == {
+        "verify_tokens": 2,
+        "verify_numbers": 2,
+        "conflict_ids": 1,
+    }
+    assert summary["truncated"] is False
+    assert stat.S_IMODE(source.stat().st_mode) == 0o444
+    backup = tools / "register.json"
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o444
+    assert json.loads(backup.read_text()) == register
+    assert dataplane.load_register(tools, app) == register
+
+    repeated = run_lock_register(source, tools, app)
+    assert repeated.returncode == 0, repeated.stderr.decode()
+    assert json.loads(repeated.stdout)["locked"] is True
+    assert json.loads(backup.read_text()) == register
+    assert stat.S_IMODE(source.stat().st_mode) == 0o444
+
+
+def test_lock_register_rejects_invalid_without_chmod_or_backup_overwrite(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    tools = tmp_path / "tools"
+    source = app / "register.json"
+    good = {
+        "expected_artifact": "report.md",
+        "verify_tokens": ["grade 4000 psi"],
+        "verify_numbers": [{"val": 4000, "unit": "psi", "rel_tol": 0.01}],
+        "conflict_ids": ["conflict-0123456789ab"],
+    }
+    source.write_text(json.dumps(good))
+    assert run_lock_register(source, tools, app).returncode == 0
+    backup = tools / "register.json"
+    good_backup = backup.read_bytes()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (app / "link").symlink_to(outside, target_is_directory=True)
+
+    invalid_cases = [
+        ("{not json", "malformed register JSON"),
+        ("[]", "JSON object"),
+        ('{"verify_tokens": []}', "expected_artifact"),
+        (
+            '{"expected_artifact": "report.md", "verify_tokens": "grade"}',
+            "verify_tokens",
+        ),
+        ('{"expected_artifact": "report.md", "verify_tokens": [1]}', "verify_tokens"),
+        (
+            '{"expected_artifact": "report.md", "verify_tokens": [""]}',
+            "verify_tokens",
+        ),
+        (
+            '{"expected_artifact": "report.md", "verify_numbers": {}}',
+            "verify_numbers",
+        ),
+        (
+            '{"expected_artifact": "report.md", "verify_numbers": [1]}',
+            "verify_numbers",
+        ),
+        (
+            (
+                '{"expected_artifact": "report.md", "verify_numbers": '
+                '[{"val": true, "unit": "W", "rel_tol": 0}]}'
+            ),
+            "number",
+        ),
+        (
+            (
+                '{"expected_artifact": "report.md", "verify_numbers": '
+                '[{"val": 1, "unit": "", "rel_tol": 0}]}'
+            ),
+            "unit",
+        ),
+        (
+            (
+                '{"expected_artifact": "report.md", "verify_numbers": '
+                '[{"val": 1, "unit": "W"}]}'
+            ),
+            "rel_tol",
+        ),
+        (
+            (
+                '{"expected_artifact": "report.md", "verify_numbers": '
+                '[{"val": 1, "unit": "W", "rel_tol": -0.1}]}'
+            ),
+            "nonnegative",
+        ),
+        (
+            (
+                '{"expected_artifact": "report.md", "verify_numbers": '
+                '[{"val": 1, "unit": "W", "rel_tol": true}]}'
+            ),
+            "number",
+        ),
+        (
+            (
+                '{"expected_artifact": "report.md", "verify_numbers": '
+                '[{"val": 1e999, "unit": "W", "rel_tol": 0}]}'
+            ),
+            "finite",
+        ),
+        (
+            (
+                '{"expected_artifact": "report.md", "verify_numbers": '
+                '[{"val": 1, "unit": "W", "rel_tol": NaN}]}'
+            ),
+            "malformed register JSON",
+        ),
+        ('{"expected_artifact": "../escape.md"}', "unsafe path"),
+        ('{"expected_artifact": "/etc/passwd"}', "unsafe path"),
+        ('{"expected_artifact": "a/../../escape.md"}', "unsafe path"),
+        ('{"expected_artifact": "link/out.md"}', "symlink"),
+        (
+            '{"expected_artifact": "report.md", "conflict_ids": "conflict-1"}',
+            "conflict_ids",
+        ),
+        ('{"expected_artifact": "report.md", "conflict_ids": [""]}', "conflict"),
+        ('{"expected_artifact": 3}', "expected_artifact"),
+        ('{"expected_artifact": []}', "expected_artifact"),
+    ]
+    for text, needle in invalid_cases:
+        source.chmod(0o644)
+        source.write_text(text)
+        result = run_lock_register(source, tools, app)
+        assert result.returncode == 2, (text, result.stdout, result.stderr)
+        assert needle in result.stderr.decode(), (text, result.stderr.decode())
+        assert b"Traceback" not in result.stderr
+        assert stat.S_IMODE(source.stat().st_mode) == 0o644, text
+        assert backup.read_bytes() == good_backup, text
+        assert stat.S_IMODE(backup.stat().st_mode) == 0o444
+        assert dataplane.load_register(tools, app) == good
+
+
+def test_lock_register_missing_register_is_usable_without_backup(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    tools = tmp_path / "tools"
+    missing = app / "register.json"
+
+    result = run_lock_register(missing, tools, app)
+
+    assert result.returncode == 0, result.stderr.decode()
+    assert b"Traceback" not in result.stderr
+    assert len(result.stdout) <= dataplane.MAX_REGISTER_BYTES
+    summary = json.loads(result.stdout)
+    assert summary["locked"] is False
+    assert summary["missing"] is True
+    assert not (tools / "register.json").exists()
+    assert dataplane.load_register(tools, app) is None
+
+    (app / "deliverable.txt").write_text("evidence\n")
+    assert run_digest(app, tools).returncode == 0
+    digest_view = json.loads((tools / "digest_full.json").read_text())
+    assert "deliverable.txt" in {entry["path"] for entry in digest_view["inventory"]}
+    assert dataplane.load_register(tools, app) is None
+
+
+def test_lock_register_missing_source_keeps_good_backup(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    tools = tmp_path / "tools"
+    source = app / "register.json"
+    register = {
+        "expected_artifact": "report.md",
+        "verify_tokens": ["keep"],
+        "verify_numbers": [],
+        "conflict_ids": [],
+    }
+    source.write_text(json.dumps(register))
+    assert run_lock_register(source, tools, app).returncode == 0
+    source.unlink()
+
+    result = run_lock_register(source, tools, app)
+
+    assert result.returncode == 0, result.stderr.decode()
+    assert json.loads(result.stdout)["missing"] is True
+    assert dataplane.load_register(tools, app) == register
+
+
+def test_lock_register_summary_stays_bounded_for_large_valid_register(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    tools = tmp_path / "tools"
+    source = app / "register.json"
+    register = {
+        "expected_artifact": ["out/a.txt", "out/b.xlsx"],
+        "verify_tokens": [f"tokens-{index:03d}-" + "é" * 80 for index in range(400)],
+        "verify_numbers": [
+            {"val": index + 0.5, "unit": "kW", "rel_tol": 0.01} for index in range(400)
+        ],
+        "conflict_ids": [f"conflict-{index:012x}" for index in range(100)],
+    }
+    source.write_text(json.dumps(register))
+
+    result = run_lock_register(source, tools, app)
+
+    assert result.returncode == 0, result.stderr.decode()
+    assert len(result.stdout) <= dataplane.MAX_REGISTER_BYTES
+    summary = json.loads(result.stdout)
+    assert summary["truncated"] is True
+    assert summary["counts"] == {
+        "verify_tokens": 400,
+        "verify_numbers": 400,
+        "conflict_ids": 100,
+    }
+    assert summary["expected_artifact"] == ["out/a.txt", "out/b.xlsx"]
+    backup = json.loads((tools / "register.json").read_text())
+    assert backup == register
+    assert stat.S_IMODE(source.stat().st_mode) == 0o444
+    assert stat.S_IMODE((tools / "register.json").stat().st_mode) == 0o444
+
+
+def test_lock_register_failure_keeps_source_permissions_and_no_temp(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    tools = tmp_path / "tools"
+    backup_dir = tools / "register.json"
+    backup_dir.mkdir(parents=True)
+    source = app / "register.json"
+    source.write_text(
+        json.dumps(
+            {
+                "expected_artifact": "report.md",
+                "verify_tokens": ["keep"],
+                "verify_numbers": [],
+                "conflict_ids": [],
+            }
+        )
+    )
+    assert stat.S_IMODE(source.stat().st_mode) == 0o644
+
+    result = run_lock_register(source, tools, app)
+
+    assert result.returncode == 2
+    assert b"Traceback" not in result.stderr
+    assert stat.S_IMODE(source.stat().st_mode) == 0o644
+    assert backup_dir.is_dir()
+    assert not (tools / ".register.json.tmp").exists()
+    assert list(tools.iterdir()) == [backup_dir]

@@ -37,6 +37,8 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked python tools/validate_ple_repo.py
+      - name: Integration control-flow suite
+        run: uv run --locked pytest -v tests/test_integration.py
       - run: uv run --locked pytest -v
 
   versioning:

@@ -1,0 +1,25 @@
+{
+  "instruction": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+  "app_files": {},
+  "env": {},
+  "neon": [
+    {
+      "status": 400,
+      "error": {"message": "unsupported max_completion_tokens"}
+    }
+  ],
+  "steps": [
+    {"op": "model"}
+  ],
+  "expect": {
+    "final_message": "hermes exited with code 1 without a final answer.",
+    "files": {},
+    "usage": [],
+    "model_calls": 1,
+    "neon_calls": 1,
+    "result_events": 0,
+    "query_prefix": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+    "query_contains": [],
+    "query_excludes": ["## Task profile", "## Evidence digest"]
+  }
+}

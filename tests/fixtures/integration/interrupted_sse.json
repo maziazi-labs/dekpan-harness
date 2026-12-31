@@ -1,0 +1,51 @@
+{
+  "instruction": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+  "app_files": {
+    "spec.txt": "Spec memo\nDoor width 900 mm\nRevision: TOTAL-42\n"
+  },
+  "env": {"ENABLE_DIGEST_REGISTER": "1", "ENABLE_GATE_REPAIR": "1"},
+  "register": "{\"expected_artifact\": \"report.md\", \"verify_tokens\": [\"TOTAL-42\"], \"verify_numbers\": [{\"val\": 900, \"unit\": \"mm\", \"rel_tol\": 0.0}], \"conflict_ids\": []}",
+  "neon": [
+    {
+      "status": 200,
+      "interrupted": true,
+      "events": [
+        {"choices": [{"index": 0, "delta": {"content": "PARTIAL SHOULD BE DISCARDED"}, "finish_reason": null}]}
+      ]
+    },
+    {
+      "status": 200,
+      "events": [
+        {"choices": [{"index": 0, "delta": {"content": "clean final answer"}, "finish_reason": null}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 250, "completion_tokens": 25, "prompt_tokens_details": {"cached_tokens": 5}}}
+      ]
+    }
+  ],
+  "steps": [
+    {"op": "write_file", "path": "/app/register.json", "content": "__REGISTER__"},
+    {"op": "exec", "command": "python3 /tmp/_ple_tools/ple_dataplane.py lock-register /app/register.json --app-root /app --tools-dir /tmp/_ple_tools", "expect_exit": 0},
+    {"op": "model"},
+    {"op": "write_file", "path": "/app/report.md", "content": "Clean memo\nTOTAL-42\n900 mm\n"},
+    {"op": "emit_result"}
+  ],
+  "expect": {
+    "structured": {
+      "status": "success",
+      "reason": "completed",
+      "answer": "clean final answer",
+      "deliverables": ["report.md"],
+      "repair": {"attempted": false, "snapshot": true, "accepted": null, "rolled_back": false, "rank_before": [1, 1, 0, 1], "rank_after": null, "reason": null}
+    },
+    "files": {"report.md": "Clean memo\nTOTAL-42\n900 mm\n"},
+    "usage": [{"model": "gemini-4-neon", "input_tokens": 250, "output_tokens": 25, "cache_read_tokens": 5}],
+    "runs": ["exploration"],
+    "model_calls_per_run": {"exploration": 1},
+    "neon_calls": 2,
+    "result_events": 1,
+    "writes": {"report.md": 1, "register.json": 1},
+    "query_contains": {"exploration": ["## Evidence digest", "spec.txt"]},
+    "register_locked": true,
+    "digest_spilled": true
+  }
+}

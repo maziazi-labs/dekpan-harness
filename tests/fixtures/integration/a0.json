@@ -1,0 +1,80 @@
+{
+  "instruction": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+  "app_files": {
+    "spec.txt": "Spec memo\nDoor width 900 mm\nRevision: TOTAL-42\n"
+  },
+  "env": {},
+  "neon": [
+    {
+      "status": 200,
+      "events": [
+        {
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "content": "A0 final answer"
+              },
+              "finish_reason": null
+            }
+          ]
+        },
+        {
+          "choices": [
+            {
+              "index": 0,
+              "delta": {},
+              "finish_reason": "stop"
+            }
+          ]
+        },
+        {
+          "choices": [],
+          "usage": {
+            "prompt_tokens": 150,
+            "completion_tokens": 30,
+            "prompt_tokens_details": {
+              "cached_tokens": 100
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "op": "write_file",
+      "path": "/app/report.md",
+      "content": "A0 memo\nTOTAL-42\n900 mm\n"
+    },
+    {
+      "op": "model"
+    },
+    {
+      "op": "emit_result"
+    }
+  ],
+  "expect": {
+    "final_message": "A0 final answer",
+    "files": {
+      "report.md": "A0 memo\nTOTAL-42\n900 mm\n"
+    },
+    "usage": [
+      {
+        "model": "gemini-4-neon",
+        "input_tokens": 150,
+        "output_tokens": 30,
+        "cache_read_tokens": 100
+      }
+    ],
+    "model_calls": 1,
+    "neon_calls": 1,
+    "result_events": 1,
+    "query_prefix": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+    "query_contains": [],
+    "query_excludes": [
+      "## Task profile",
+      "## Evidence digest"
+    ]
+  }
+}

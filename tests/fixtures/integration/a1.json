@@ -1,0 +1,99 @@
+{
+  "instruction": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+  "app_files": {
+    "spec.txt": "Spec memo\nDoor width 900 mm\nRevision: TOTAL-42\n"
+  },
+  "env": {
+    "ENABLE_DIGEST_REGISTER": "1"
+  },
+  "register": "{\"expected_artifact\": \"report.md\", \"verify_tokens\": [\"TOTAL-42\"], \"verify_numbers\": [{\"val\": 900, \"unit\": \"mm\", \"rel_tol\": 0.0}], \"conflict_ids\": []}",
+  "neon": [
+    {
+      "status": 200,
+      "events": [
+        {
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "content": "A1 final answer"
+              },
+              "finish_reason": null
+            }
+          ]
+        },
+        {
+          "choices": [
+            {
+              "index": 0,
+              "delta": {},
+              "finish_reason": "stop"
+            }
+          ]
+        },
+        {
+          "choices": [],
+          "usage": {
+            "prompt_tokens": 210,
+            "completion_tokens": 40,
+            "prompt_tokens_details": {
+              "cached_tokens": 20
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "op": "write_file",
+      "path": "/app/register.json",
+      "content": "__REGISTER__"
+    },
+    {
+      "op": "exec",
+      "command": "python3 /tmp/_ple_tools/ple_dataplane.py lock-register /app/register.json --app-root /app --tools-dir /tmp/_ple_tools",
+      "expect_exit": 0
+    },
+    {
+      "op": "write_file",
+      "path": "/app/report.md",
+      "content": "A1 memo\nTOTAL-42\n900 mm\n"
+    },
+    {
+      "op": "model"
+    },
+    {
+      "op": "emit_result"
+    }
+  ],
+  "expect": {
+    "final_message": "A1 final answer",
+    "files": {
+      "report.md": "A1 memo\nTOTAL-42\n900 mm\n"
+    },
+    "usage": [
+      {
+        "model": "gemini-4-neon",
+        "input_tokens": 210,
+        "output_tokens": 40,
+        "cache_read_tokens": 20
+      }
+    ],
+    "model_calls": 1,
+    "neon_calls": 1,
+    "result_events": 1,
+    "query_prefix": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+    "query_contains": [
+      "## Task profile: MEMO",
+      "## Evidence digest",
+      "spec.txt",
+      "## Evidence register",
+      "lock-register",
+      "## Scratch and lossless spilling"
+    ],
+    "query_excludes": [],
+    "register_locked": true,
+    "digest_spilled": true
+  }
+}

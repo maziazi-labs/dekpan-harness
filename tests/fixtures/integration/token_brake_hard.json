@@ -1,0 +1,36 @@
+{
+  "instruction": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+  "app_files": {},
+  "env": {"ENABLE_GATE_REPAIR": "1"},
+  "limits": {"agent_timeout_sec": 140},
+  "neon": [
+    {
+      "status": 200,
+      "events": [
+        {"choices": [{"index": 0, "delta": {"content": "first answer"}, "finish_reason": null}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 87999999, "completion_tokens": 1}}
+      ]
+    }
+  ],
+  "steps": [
+    {"op": "model"},
+    {"op": "model", "ignore_error": true},
+    {"op": "emit_result"}
+  ],
+  "expect": {
+    "structured": {
+      "status": "token_brake",
+      "reason": "hard token cap reached",
+      "answer": "first answer",
+      "deliverables": []
+    },
+    "files": {},
+    "usage": [{"model": "gemini-4-neon", "input_tokens": 87999999, "output_tokens": 1, "cache_read_tokens": 0}],
+    "model_calls": 2,
+    "model_statuses": [200, 403],
+    "neon_calls": 1,
+    "result_events": 1,
+    "query_excludes": ["## Task profile", "## Evidence digest"]
+  }
+}

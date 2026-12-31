@@ -1,0 +1,41 @@
+{
+  "instruction": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+  "app_files": {
+    "spec.txt": "Spec memo\nDoor width 900 mm\nRevision: TOTAL-42\n"
+  },
+  "env": {"ENABLE_DIGEST_REGISTER": "1"},
+  "register": "{\"expected_artifact\": \"report.md\", \"verify_tokens\": [\"TOTAL-42\"], \"verify_numbers\": [{\"val\": 900, \"unit\": \"mm\", \"rel_tol\": 0.0}], \"conflict_ids\": []}",
+  "neon": [
+    {
+      "status": 200,
+      "events": [
+        {"choices": [{"index": 0, "delta": {"content": "recovered answer"}, "finish_reason": null}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 180, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 0}}}
+      ]
+    }
+  ],
+  "steps": [
+    {"op": "write_file", "path": "/app/register.json", "content": "{\"expected_artifact\": \"report.md\", \"verify_numbers\": [{\"val\": 900, \"unit\": \"mm\"}]}"},
+    {"op": "exec", "command": "python3 /tmp/_ple_tools/ple_dataplane.py lock-register /app/register.json --app-root /app --tools-dir /tmp/_ple_tools", "expect_exit": 2},
+    {"op": "write_file", "path": "/app/register.json", "content": "__REGISTER__"},
+    {"op": "exec", "command": "python3 /tmp/_ple_tools/ple_dataplane.py lock-register /app/register.json --app-root /app --tools-dir /tmp/_ple_tools", "expect_exit": 0},
+    {"op": "write_file", "path": "/app/report.md", "content": "Recovered memo\nTOTAL-42\n900 mm\n"},
+    {"op": "model"},
+    {"op": "emit_result"}
+  ],
+  "expect": {
+    "final_message": "recovered answer",
+    "files": {"report.md": "Recovered memo\nTOTAL-42\n900 mm\n"},
+    "usage": [{"model": "gemini-4-neon", "input_tokens": 180, "output_tokens": 20, "cache_read_tokens": 0}],
+    "model_calls": 1,
+    "neon_calls": 1,
+    "result_events": 1,
+    "query_prefix": "Write a memo to /app/report.md that states the value TOTAL-42 and 900 mm.",
+    "query_contains": ["## Evidence register"],
+    "query_excludes": [],
+    "register_locked": true,
+    "register_exit_codes": [2, 0],
+    "digest_spilled": true
+  }
+}

@@ -7,8 +7,8 @@ import json
 import math
 import os
 import shlex
-import struct
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -1697,3 +1697,413 @@ def test_lock_register_failure_keeps_source_permissions_and_no_temp(tmp_path):
     assert backup_dir.is_dir()
     assert not (tools / ".register.json.tmp").exists()
     assert list(tools.iterdir()) == [backup_dir]
+
+
+def write_formula_xlsx(path, cells):
+    cell_xml = []
+    for ref, formula, cached in cells:
+        attrs = f' r="{ref}"'
+        if cached in ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?"):
+            attrs += ' t="e"'
+        children = ""
+        if formula is not None:
+            children += f"<f>{escape(formula)}</f>"
+        if cached is not None:
+            children += f"<v>{escape(str(cached))}</v>"
+        cell_xml.append(f"<c{attrs}>{children}</c>")
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData><row r="1">{"".join(cell_xml)}</row></sheetData></worksheet>'
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/'
+        'relationships"><Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("xl/workbook.xml", workbook)
+        archive.writestr("xl/_rels/workbook.xml.rels", rels)
+        archive.writestr("xl/worksheets/sheet1.xml", sheet)
+
+
+def write_valid_xlsx(path, label="final"):
+    write_xlsx(path, {"Data": [["Item", label], ["Door", 2]]})
+
+
+def run_file_gate(instruction_file, source, tools, *extra):
+    return subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "file_gate",
+            "--instruction-file",
+            str(instruction_file),
+            "--source",
+            str(source),
+            "--tools-dir",
+            str(tools),
+            *extra,
+        ],
+        capture_output=True,
+        check=False,
+    )
+
+
+def install_fake_openpyxl(monkeypatch, rows=(("1",),)):
+    class Sheet:
+        title = "Sheet1"
+
+        def iter_rows(self, values_only=True):
+            return iter(rows)
+
+    class Book:
+        def __init__(self):
+            self.worksheets = [Sheet()]
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    module = types.ModuleType("openpyxl")
+    module.load_workbook = lambda *_args, **_kwargs: Book()
+    monkeypatch.setitem(sys.modules, "openpyxl", module)
+
+
+def test_file_gate_instruction_target_positive_and_unchanged_starter(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    report = app / "report.xlsx"
+    write_valid_xlsx(report, "starter")
+    tools = tmp_path / "tools"
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Create `/app/report.xlsx` with the final summary.\n")
+    assert run_digest(app, tools).returncode == 0
+    (app / "memo.txt").write_text("unrelated\n")
+
+    unchanged = run_file_gate(instruction, app, tools)
+    assert unchanged.returncode == 0, unchanged.stderr.decode()
+    view = json.loads(unchanged.stdout)
+    assert view["pass"] is False
+    assert view["targets"][0]["path"] == "report.xlsx"
+    assert view["targets"][0]["sources"] == ["instruction"]
+    assert any(defect["code"] == "unchanged" for defect in view["defects"])
+
+    write_valid_xlsx(report, "final")
+    changed = run_file_gate(instruction, app, tools)
+    assert changed.returncode == 0, changed.stderr.decode()
+    view = json.loads(changed.stdout)
+    assert view["pass"] is True
+    assert view["defects"] == []
+    assert view["targets"][0]["path"] == "report.xlsx"
+    assert view["targets"][0]["changed"] is True
+
+
+def test_file_gate_stray_valid_file_cannot_mask_missing_target(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "notes.txt").write_text("starter\n")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    (app / "memo.txt").write_text("stray valid change\n")
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Deliver /app/report.xlsx before finishing.\n")
+
+    result = run_file_gate(instruction, app, tools)
+
+    assert result.returncode == 0, result.stderr.decode()
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    assert [target["path"] for target in view["targets"]] == ["report.xlsx"]
+    assert view["targets"][0]["status"] == "missing"
+    assert any(
+        defect["target"] == "report.xlsx" and defect["code"] == "missing"
+        for defect in view["defects"]
+    )
+
+
+def test_file_gate_expected_artifact_source(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "out").mkdir()
+    report = app / "out" / "report.md"
+    report.write_text("starter memo\n")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    source = app / "register.json"
+    source.write_text(
+        json.dumps(
+            {
+                "expected_artifact": "out/report.md",
+                "verify_tokens": [],
+                "verify_numbers": [],
+                "conflict_ids": [],
+            }
+        )
+    )
+    assert run_lock_register(source, tools, app).returncode == 0
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Complete the requested memo.\n")
+
+    unchanged = run_file_gate(instruction, app, tools)
+    view = json.loads(unchanged.stdout)
+    assert view["pass"] is False
+    assert any(defect["code"] == "unchanged" for defect in view["defects"])
+
+    report.write_text("final memo with evidence\n")
+    changed = run_file_gate(instruction, app, tools)
+    view = json.loads(changed.stdout)
+    assert view["pass"] is True
+    assert view["targets"][0]["path"] == "out/report.md"
+    assert view["targets"][0]["sources"] == ["expected_artifact"]
+
+    report.unlink()
+    missing = run_file_gate(instruction, app, tools)
+    view = json.loads(missing.stdout)
+    assert view["pass"] is False
+    assert any(defect["code"] == "missing" for defect in view["defects"])
+
+
+def test_file_gate_sha_diff_fallback_ignores_hidden_and_temp_noise(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "notes.txt").write_text("starter\n")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Complete the deliverable.\n")
+
+    empty = run_file_gate(instruction, app, tools)
+    view = json.loads(empty.stdout)
+    assert view["pass"] is False
+    assert any(defect["code"] == "no_target" for defect in view["defects"])
+
+    (app / "notes.txt").write_text("a real changed deliverable\n")
+    positive = run_file_gate(instruction, app, tools)
+    view = json.loads(positive.stdout)
+    assert view["pass"] is True
+    assert view["targets"][0]["path"] == "notes.txt"
+    assert view["targets"][0]["sources"] == ["diff"]
+
+    assert run_digest(app, tools).returncode == 0
+    (app / ".cache").mkdir()
+    (app / ".cache" / "hidden.txt").write_text("hidden\n")
+    (app / "~$notes.docx").write_text("office lock\n")
+    (app / "scratch.tmp").write_text("temporary\n")
+    (app / "draft.txt~").write_text("editor backup\n")
+    noise = run_file_gate(instruction, app, tools)
+    view = json.loads(noise.stdout)
+    assert view["pass"] is False
+    assert any(defect["code"] == "no_target" for defect in view["defects"])
+    assert view["targets"] == []
+
+
+def test_file_gate_pure_mcp_requires_action_evidence(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "notes.txt").write_text("starter\n")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    (app / "stray.txt").write_text("valid stray file\n")
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Use the compliance MCP server to submit the notice.\n")
+
+    missing = run_file_gate(instruction, app, tools)
+    view = json.loads(missing.stdout)
+    assert view["pass"] is False
+    assert any(defect["code"] == "mcp_evidence" for defect in view["defects"])
+
+    evidence = tmp_path / "mcp_evidence.json"
+    evidence.write_text(json.dumps([{"tool": "submit_notice", "ok": True}]))
+    passed = run_file_gate(instruction, app, tools, "--mcp-evidence", str(evidence))
+    view = json.loads(passed.stdout)
+    assert view["pass"] is True
+    assert view["defects"] == []
+    assert view["targets"][0]["kind"] == "mcp"
+    assert view["targets"][0]["actions"] == 1
+
+    evidence.write_text("[]")
+    denied = run_file_gate(instruction, app, tools, "--mcp-evidence", str(evidence))
+    view = json.loads(denied.stdout)
+    assert view["pass"] is False
+    assert any(defect["code"] == "mcp_evidence" for defect in view["defects"])
+
+
+def test_file_gate_rejects_empty_and_unparseable_targets(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "empty.txt").write_text("starter content\n")
+    write_valid_xlsx(app / "broken.xlsx", "starter")
+    (app / "bad.json").write_text('{"ok": true}')
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text(
+        "Update /app/empty.txt, /app/broken.xlsx and /app/bad.json.\n"
+    )
+    (app / "empty.txt").write_text("")
+    (app / "broken.xlsx").write_bytes(b"PK\x03\x04not a workbook")
+    (app / "bad.json").write_text("{not json")
+
+    result = run_file_gate(instruction, app, tools)
+
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    status = {target["path"]: target["status"] for target in view["targets"]}
+    assert status["empty.txt"] == "empty"
+    assert status["broken.xlsx"] == "unparseable"
+    assert status["bad.json"] == "unparseable"
+
+
+def test_file_gate_formula_error_and_unknown_cache_warnings(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    report = app / "report.xlsx"
+    write_valid_xlsx(report, "starter")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Deliver /app/report.xlsx.\n")
+
+    write_formula_xlsx(report, [("A1", "1/0", "#DIV/0!")])
+    confirmed = run_file_gate(instruction, app, tools)
+    view = json.loads(confirmed.stdout)
+    assert view["pass"] is False
+    assert any(defect["code"] == "formula_error" for defect in view["defects"])
+    assert "#DIV/0!" in confirmed.stdout.decode()
+
+    write_formula_xlsx(report, [("A1", "1+1", None)])
+    monkeypatch.setattr(dataplane, "_find_soffice", lambda _explicit=None: None)
+    unknown = dataplane.file_gate(instruction, app, tools)
+    assert unknown["pass"] is True
+    assert unknown["defects"] == []
+    assert any("unknown cached" in line for line in unknown["warnings"])
+    assert any("soffice unavailable" in line for line in unknown["warnings"])
+
+
+def test_file_gate_failed_recalc_leaves_original_intact_and_missing_soffice(
+    tmp_path, monkeypatch
+):
+    app = tmp_path / "app"
+    app.mkdir()
+    report = app / "report.xlsx"
+    write_valid_xlsx(report, "starter")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Deliver /app/report.xlsx.\n")
+    write_formula_xlsx(report, [("A1", "1+1", "2")])
+    original = report.read_bytes()
+    install_fake_openpyxl(monkeypatch)
+    failing = tmp_path / "soffice"
+    failing.write_text("#!/bin/sh\nexit 1\n")
+    failing.chmod(0o755)
+
+    failed = dataplane.file_gate(instruction, app, tools, soffice=failing)
+
+    assert failed["pass"] is True
+    assert any("recalculation failed" in line for line in failed["warnings"])
+    assert report.read_bytes() == original
+
+    monkeypatch.setattr(dataplane, "_find_soffice", lambda _explicit=None: None)
+    missing = dataplane.file_gate(instruction, app, tools)
+    assert missing["pass"] is True
+    assert any("soffice unavailable" in line for line in missing["warnings"])
+    assert not any("unknown cached" in line for line in missing["warnings"])
+    assert report.read_bytes() == original
+
+
+def test_file_gate_successful_recalc_replaces_validated_copy(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    report = app / "report.xlsx"
+    write_valid_xlsx(report, "starter")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Deliver /app/report.xlsx.\n")
+    write_formula_xlsx(report, [("A1", "1+1", "2")])
+    original_sha = hashlib.sha256(report.read_bytes()).hexdigest()
+    install_fake_openpyxl(monkeypatch)
+    soffice = tmp_path / "soffice"
+    soffice.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "outdir = pathlib.Path(args[args.index('--outdir') + 1])\n"
+        "src = pathlib.Path(args[-1])\n"
+        "(outdir / src.name).write_bytes(b'recalculated workbook')\n"
+    )
+    soffice.chmod(0o755)
+
+    result = dataplane.file_gate(instruction, app, tools, soffice=soffice)
+
+    assert result["pass"] is True
+    assert result["defects"] == []
+    assert report.read_bytes() == b"recalculated workbook"
+    assert hashlib.sha256(report.read_bytes()).hexdigest() != original_sha
+    assert (
+        result["targets"][0]["sha256"]
+        == hashlib.sha256(report.read_bytes()).hexdigest()
+    )
+
+
+def test_file_gate_output_is_bounded_to_32kb(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "starter.txt").write_text("starter\n")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    for index in range(300):
+        (app / f"{index:04d}-{'x' * 150}.txt").write_text("valid content\n")
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Complete the deliverable.\n")
+
+    result = run_file_gate(instruction, app, tools)
+
+    assert result.returncode == 0, result.stderr.decode()
+    assert len(result.stdout) <= dataplane.MAX_FILE_GATE_BYTES
+    view = json.loads(result.stdout)
+    assert {"pass", "targets", "warnings", "defects"} <= set(view)
+    assert encoded_len(view) + 1 <= dataplane.MAX_FILE_GATE_BYTES
+    assert view["truncated"] is True
+
+
+def test_file_gate_bare_filename_before_sentence_period_is_explicit_target(tmp_path):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "notes.txt").write_text("starter\n")
+    tools = tmp_path / "tools"
+    assert run_digest(app, tools).returncode == 0
+    (app / "stray.txt").write_text("valid stray change\n")
+    instruction = tmp_path / "instruction.md"
+    instruction.write_text("Save the result to report.xlsx.\n")
+
+    result = run_file_gate(instruction, app, tools)
+
+    view = json.loads(result.stdout)
+    assert view["pass"] is False
+    assert [target["path"] for target in view["targets"]] == ["report.xlsx"]
+    assert view["targets"][0]["status"] == "missing"
+    assert any(
+        defect["target"] == "report.xlsx" and defect["code"] == "missing"
+        for defect in view["defects"]
+    )
+
+
+def test_instruction_targets_or_actions_across_repeated_paths():
+    text = (
+        "Read data.xlsx and create report.xlsx from it. "
+        "Then update data.xlsx with totals."
+    )
+
+    assert set(dataplane._instruction_targets(text)) == {"data.xlsx", "report.xlsx"}

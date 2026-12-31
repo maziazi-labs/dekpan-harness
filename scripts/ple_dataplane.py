@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -42,6 +43,35 @@ MAX_CONFLICTS_BYTES = 20 * 1024
 MAX_LOOKUP_BYTES = 12 * 1024
 MAX_REGISTER_BYTES = 16 * 1024
 MAX_REGISTER_INPUT_BYTES = 512 * 1024
+MAX_FILE_GATE_BYTES = 32 * 1024
+MAX_INSTRUCTION_BYTES = 512 * 1024
+MAX_GATE_DEFECTS = 200
+MAX_FORMULA_ISSUES = 20
+RECALC_TIMEOUT_SEC = 60.0
+ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?")
+MCP_RE = re.compile(r"\bmcp\b|model context protocol", re.IGNORECASE)
+ARTIFACT_SUFFIX_RE = (
+    r"(?:xlsx|xlsm|xls|csv|tsv|docx|doc|pdf|pptx|ppt|md|txt|json|yaml|yml|"
+    r"xml|html|htm|dxf|ifc|py|sh|sql|zip|png|jpg|jpeg|svg|rtf|odt|ods|"
+    r"tex|log|ini|toml)"
+)
+FILE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./~$-])((?:\./|/app/)?[A-Za-z0-9_.-]+"
+    r"(?:/[A-Za-z0-9_.-]+)*\."
+    + ARTIFACT_SUFFIX_RE
+    + r")(?![A-Za-z0-9_/-])(?!\.[A-Za-z0-9])",
+    re.IGNORECASE,
+)
+APP_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./~$-])(/app/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)"
+    r"(?![A-Za-z0-9_/-])(?!\.[A-Za-z0-9])"
+)
+ACTION_VERB_RE = re.compile(
+    r"\b(?:create|write|save|produce|generate|output|deliver|submit|export|"
+    r"build|update|modify|edit|complete|fill|record|prepare|store|place|put|"
+    r"publish)\b",
+    re.IGNORECASE,
+)
 MAX_TABLE_ROWS = 50
 MAX_TABLE_COLS = 20
 MAX_CONFLICT_ENTRIES = 150
@@ -1649,6 +1679,698 @@ def load_register(
     return _read_register(path, Path(app_root))
 
 
+def _instruction_targets(text: str) -> list[str]:
+    matches: list[tuple[int, str]] = []
+    for pattern in (FILE_TOKEN_RE, APP_TOKEN_RE):
+        for match in pattern.finditer(text):
+            matches.append((match.start(), match.group(1)))
+    matches.sort()
+    order: list[str] = []
+    action_flags: dict[str, bool] = {}
+    for start, token in matches:
+        rel = token.strip("`'\"()[]<>.,;:")
+        if rel.startswith("/app/"):
+            rel = rel[5:]
+        elif rel.startswith("./"):
+            rel = rel[2:]
+        if not rel:
+            continue
+        try:
+            _safe_rel(rel)
+        except ValueError:
+            continue
+        prefix = text[max(0, start - 100) : start]
+        segment = re.split(r"[\n;]|(?<=[.!?])\s+", prefix)[-1]
+        is_action = bool(ACTION_VERB_RE.search(segment))
+        if rel not in action_flags:
+            action_flags[rel] = is_action
+            order.append(rel)
+        else:
+            action_flags[rel] = action_flags[rel] or is_action
+    chosen = [rel for rel in order if action_flags[rel]] or order
+    return chosen
+
+
+def _is_noise(rel: str) -> bool:
+    suffixes = (".tmp", ".temp", ".swp", ".swo", ".bak", ".lock")
+    for part in rel.split("/"):
+        if not part:
+            continue
+        if part.startswith((".", "~$")):
+            return True
+        if part.startswith("#") and part.endswith("#"):
+            return True
+        if part.endswith("~") or part.lower().endswith(suffixes):
+            return True
+    return False
+
+
+def _add_defect(
+    defects: list[dict[str, str]], target: str, code: str, message: str
+) -> None:
+    if len(defects) >= MAX_GATE_DEFECTS:
+        return
+    defects.append(
+        {
+            "target": target,
+            "code": code,
+            "message": _clip_text(" ".join(str(message).split()), MAX_WARNING_CHARS),
+        }
+    )
+
+
+def _mark_defect(
+    defects: list[dict[str, str]],
+    entry: dict[str, Any],
+    target: str,
+    code: str,
+    message: str,
+) -> None:
+    _add_defect(defects, target, code, message)
+    if entry["status"] == "ok":
+        entry["status"] = code
+
+
+def _inspect_xlsx(
+    path: Path,
+) -> tuple[dict[str, Any] | None, str | None]:
+    errors: list[str] = []
+    unknown: list[str] = []
+    has_formulas = False
+    nonempty = False
+    try:
+        with zipfile.ZipFile(path) as archive:
+            shared = _xlsx_shared_strings(archive)
+            sheets = _xlsx_sheets(archive)
+            if not sheets:
+                return None, "no worksheets"
+            for name, target in sheets:
+                data = _zip_entry(archive, target)
+                if data is None:
+                    raise ValueError(f"missing worksheet {target}")
+                root = ET.fromstring(data)
+                sheet_data = next(
+                    (node for node in root.iter() if _local(node.tag) == "sheetData"),
+                    None,
+                )
+                if sheet_data is None:
+                    continue
+                for row in sheet_data:
+                    if _local(row.tag) != "row":
+                        continue
+                    for cell in _children(row, "c"):
+                        ref = cell.attrib.get("r", "?")
+                        cell_type = cell.attrib.get("t", "n")
+                        formula = next(
+                            (node for node in cell if _local(node.tag) == "f"), None
+                        )
+                        raw_v = next(
+                            (
+                                node.text or ""
+                                for node in cell
+                                if _local(node.tag) == "v"
+                            ),
+                            "",
+                        )
+                        if cell_type == "inlineStr":
+                            value = _text_of(cell)
+                        elif cell_type == "s":
+                            if raw_v:
+                                index = int(raw_v)
+                                if index < 0 or index >= len(shared):
+                                    raise ValueError(
+                                        f"bad shared string index {raw_v!r}"
+                                    )
+                                value = shared[index]
+                            else:
+                                value = ""
+                        elif cell_type == "b":
+                            value = "TRUE" if raw_v.strip() == "1" else "FALSE"
+                        else:
+                            value = raw_v
+                        token = value.strip()
+                        if token in ERROR_TOKENS and len(errors) < MAX_FORMULA_ISSUES:
+                            errors.append(f"{name}!{ref} {token}")
+                        if formula is not None:
+                            has_formulas = True
+                            if (
+                                not raw_v.strip()
+                                and cell_type != "inlineStr"
+                                and len(unknown) < MAX_FORMULA_ISSUES
+                            ):
+                                unknown.append(f"{name}!{ref}")
+                        if token or formula is not None:
+                            nonempty = True
+    except (OSError, ValueError, zipfile.BadZipFile, ET.ParseError, KeyError) as exc:
+        return None, _short(exc)
+    return {
+        "errors": errors,
+        "unknown": unknown,
+        "has_formulas": has_formulas,
+        "nonempty": nonempty,
+    }, None
+
+
+def _openpyxl_validate(path: Path) -> tuple[list[str], bool]:
+    import openpyxl
+
+    book = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+    errors: list[str] = []
+    nonempty = False
+    try:
+        for sheet in book.worksheets:
+            for row in sheet.iter_rows(values_only=True):
+                for value in row:
+                    if value is None:
+                        continue
+                    text = str(value).strip()
+                    if not text:
+                        continue
+                    if text in ERROR_TOKENS:
+                        if len(errors) < MAX_FORMULA_ISSUES:
+                            errors.append(f"{sheet.title} {text}")
+                    else:
+                        nonempty = True
+    finally:
+        book.close()
+    return errors, nonempty
+
+
+def _find_soffice(explicit: str | os.PathLike[str] | None = None) -> str | None:
+    if explicit:
+        return str(explicit)
+    env = os.environ.get("PLE_SOFFICE")
+    if env:
+        return env
+    return shutil.which("soffice") or shutil.which("libreoffice")
+
+
+def _recalculate_xlsx(
+    path: Path,
+    rel: str,
+    soffice: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    binary = _find_soffice(soffice)
+    if binary is None:
+        return {
+            "status": "unavailable",
+            "warnings": [f"{rel}: soffice unavailable; skipped recalculation"],
+            "errors": [],
+        }
+    try:
+        import openpyxl  # noqa: F401
+    except ImportError:
+        return {
+            "status": "unavailable",
+            "warnings": [f"{rel}: openpyxl unavailable; skipped recalculation"],
+            "errors": [],
+        }
+    try:
+        with tempfile.TemporaryDirectory(prefix="ple_gate_") as temp:
+            base = Path(temp)
+            work = base / "input"
+            work.mkdir()
+            outdir = base / "out"
+            outdir.mkdir()
+            profile = base / "profile"
+            source = work / path.name
+            shutil.copyfile(path, source)
+            command = [
+                binary,
+                "--headless",
+                "--norestore",
+                "--convert-to",
+                "xlsx",
+                "--outdir",
+                str(outdir),
+                f"-env:UserInstallation={profile.resolve().as_uri()}",
+                str(source),
+            ]
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                timeout=RECALC_TIMEOUT_SEC,
+                check=False,
+            )
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout).decode(
+                    "utf-8", errors="replace"
+                )
+                detail = _clip_text(" ".join(detail.split()), 120) or "no diagnostic"
+                return {
+                    "status": "failed",
+                    "warnings": [
+                        (
+                            f"{rel}: recalculation failed (exit "
+                            f"{completed.returncode}): {detail}"
+                        )
+                    ],
+                    "errors": [],
+                }
+            output = outdir / path.name
+            if not output.is_file():
+                candidates = sorted(item for item in outdir.iterdir() if item.is_file())
+                if len(candidates) != 1:
+                    return {
+                        "status": "failed",
+                        "warnings": [f"{rel}: recalculation produced no output"],
+                        "errors": [],
+                    }
+                output = candidates[0]
+            if output.stat().st_size == 0:
+                return {
+                    "status": "failed",
+                    "warnings": [f"{rel}: recalculation produced an empty file"],
+                    "errors": [],
+                }
+            try:
+                errors, nonempty = _openpyxl_validate(output)
+            except Exception as exc:  # noqa: BLE001 - optional validator/library errors
+                return {
+                    "status": "failed",
+                    "warnings": [
+                        f"{rel}: recalculation validation failed: {_short(exc)}"
+                    ],
+                    "errors": [],
+                }
+            if errors:
+                return {"status": "errors", "warnings": [], "errors": errors}
+            if not nonempty:
+                return {
+                    "status": "failed",
+                    "warnings": [f"{rel}: recalculated workbook is empty"],
+                    "errors": [],
+                }
+            data = output.read_bytes()
+            mode = path.stat().st_mode & 0o777
+            temp_target = path.with_name(f".{path.name}.recalc.tmp")
+            if temp_target.is_symlink() or temp_target.exists():
+                temp_target.unlink()
+            try:
+                temp_target.write_bytes(data)
+                os.chmod(temp_target, mode)
+                os.replace(temp_target, path)
+            except Exception:
+                temp_target.unlink(missing_ok=True)
+                raise
+            return {
+                "status": "replaced",
+                "sha256": _sha256_file(path),
+                "warnings": [],
+                "errors": [],
+            }
+    except Exception as exc:  # noqa: BLE001 - failed recalc leaves original intact
+        return {
+            "status": "failed",
+            "warnings": [f"{rel}: recalculation failed: {_short(exc)}"],
+            "errors": [],
+        }
+
+
+def _mcp_evidence_count(path: Path) -> int:
+    try:
+        data, _truncated = _read_capped(path, MAX_INSTRUCTION_BYTES)
+    except OSError:
+        return 0
+    text = data.decode("utf-8", errors="replace").strip()
+    if not text:
+        return 0
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return len([line for line in text.splitlines() if line.strip()])
+    if isinstance(value, list):
+        return len(value)
+    if isinstance(value, dict):
+        actions = value.get("actions")
+        if isinstance(actions, list):
+            return len(actions)
+        count = value.get("count")
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            return count
+        if value.get("ok") is True or value.get("action"):
+            return 1
+        return 0
+    return 1 if value else 0
+
+
+def _fit_file_gate(view: dict[str, Any]) -> dict[str, Any]:
+    limit = MAX_FILE_GATE_BYTES - 1
+    view.setdefault("truncated", False)
+
+    def size() -> int:
+        return len((_dumps(view) + "\n").encode("utf-8"))
+
+    while size() > limit:
+        trimmed = False
+        for key in ("warnings", "targets", "defects"):
+            if len(view.get(key, [])) > 1:
+                view[key].pop()
+                view["truncated"] = True
+                trimmed = True
+                break
+        if trimmed:
+            continue
+        if view.get("warnings"):
+            view["warnings"].pop()
+            view["truncated"] = True
+            continue
+        clipped = False
+        for section in ("targets", "defects"):
+            for item in view.get(section, []):
+                if not isinstance(item, dict):
+                    continue
+                for field_name in ("message", "path", "sources"):
+                    value = item.get(field_name)
+                    if isinstance(value, str) and len(value) > 40:
+                        item[field_name] = value[:40]
+                        clipped = True
+                        break
+                if clipped:
+                    break
+            if clipped:
+                break
+        if not clipped:
+            break
+        view["truncated"] = True
+    return view
+
+
+def file_gate(
+    instruction_file: str | os.PathLike[str],
+    source: str | os.PathLike[str] = APP_ROOT,
+    tools_dir: str | os.PathLike[str] = TOOLS_DIR,
+    mcp_evidence: str | os.PathLike[str] | None = None,
+    soffice: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Check that an explicit, changed and valid deliverable exists."""
+    instruction_path = Path(instruction_file)
+    if not instruction_path.is_file():
+        raise ValueError(f"instruction file not found: {instruction_path}")
+    try:
+        raw, truncated = _read_capped(instruction_path, MAX_INSTRUCTION_BYTES)
+    except OSError as exc:
+        raise ValueError(f"instruction unreadable: {_short(exc)}") from exc
+    instruction = raw.decode("utf-8", errors="replace")
+    app = Path(source)
+    if not app.is_dir():
+        raise ValueError(f"source is not a directory: {app}")
+    tools = Path(tools_dir)
+    warnings: list[str] = []
+    defects: list[dict[str, str]] = []
+    targets: list[dict[str, Any]] = []
+    if truncated:
+        _warn(warnings, "instruction truncated")
+
+    target_map: dict[str, list[str]] = {}
+
+    def add_target(rel: str, origin: str) -> None:
+        rel = _safe_rel(rel)
+        if _is_noise(rel):
+            return
+        origins = target_map.setdefault(rel, [])
+        if origin not in origins:
+            origins.append(origin)
+
+    for rel in _instruction_targets(instruction):
+        try:
+            add_target(rel, "instruction")
+        except ValueError:
+            continue
+    try:
+        register = load_register(tools, app)
+    except (OSError, TypeError, ValueError) as exc:
+        register = None
+        _warn(warnings, f"register unavailable: {_short(exc)}")
+    if register is not None:
+        raw_artifact = register["expected_artifact"]
+        artifacts = [raw_artifact] if isinstance(raw_artifact, str) else raw_artifact
+        for rel in artifacts:
+            add_target(rel, "expected_artifact")
+
+    explicit = bool(target_map)
+    if not explicit and MCP_RE.search(instruction):
+        actions = 0
+        if mcp_evidence is not None:
+            evidence = Path(mcp_evidence)
+            if evidence.is_file():
+                actions = _mcp_evidence_count(evidence)
+            else:
+                _warn(warnings, f"mcp evidence unavailable: {evidence}")
+        if actions > 0:
+            targets.append(
+                {
+                    "kind": "mcp",
+                    "sources": ["mcp"],
+                    "status": "ok",
+                    "actions": actions,
+                }
+            )
+        else:
+            _add_defect(
+                defects,
+                "mcp",
+                "mcp_evidence",
+                "pure MCP task requires evidence of action",
+            )
+        return _fit_file_gate(
+            {
+                "pass": not defects,
+                "targets": targets,
+                "warnings": warnings,
+                "defects": defects,
+                "truncated": False,
+            }
+        )
+
+    baseline: dict[str, str] | None = None
+    baseline_problem: str | None = None
+    try:
+        baseline = _load_baseline(tools / "initial_hashes.json")
+    except (OSError, TypeError, ValueError) as exc:
+        baseline_problem = _short(exc)
+    if not explicit:
+        if baseline is None:
+            _add_defect(
+                defects,
+                "baseline",
+                "baseline",
+                f"baseline hashes unavailable: {baseline_problem}",
+            )
+            _add_defect(
+                defects,
+                "",
+                "no_target",
+                "no explicit target and no changed deliverable",
+            )
+            return _fit_file_gate(
+                {
+                    "pass": False,
+                    "targets": targets,
+                    "warnings": warnings,
+                    "defects": defects,
+                    "truncated": False,
+                }
+            )
+        try:
+            current = _scan_tree(app, excluded=(tools,))
+        except (OSError, ValueError) as exc:
+            _warn(warnings, f"app scan failed: {_short(exc)}")
+            current = {}
+        changed: list[str] = []
+        for rel, path in sorted(current.items()):
+            if _is_noise(rel):
+                continue
+            try:
+                sha = _sha256_file(path)
+            except OSError as exc:
+                _warn(warnings, f"{rel}: unreadable: {_short(exc)}")
+                continue
+            if baseline.get(rel) != sha:
+                changed.append(rel)
+        if not changed:
+            _add_defect(
+                defects,
+                "",
+                "no_target",
+                "no explicit target and no changed deliverable",
+            )
+            return _fit_file_gate(
+                {
+                    "pass": False,
+                    "targets": targets,
+                    "warnings": warnings,
+                    "defects": defects,
+                    "truncated": False,
+                }
+            )
+        for rel in changed:
+            add_target(rel, "diff")
+    elif baseline is None:
+        _add_defect(
+            defects,
+            "baseline",
+            "baseline",
+            f"baseline hashes unavailable: {baseline_problem}",
+        )
+
+    for rel, origins in target_map.items():
+        entry: dict[str, Any] = {
+            "path": rel,
+            "sources": list(origins),
+            "status": "ok",
+        }
+        targets.append(entry)
+
+        try:
+            path = _safe_path(app, rel)
+        except (OSError, ValueError) as exc:
+            _mark_defect(defects, entry, rel, "unsafe", f"{rel}: {exc}")
+            continue
+        if not path.exists():
+            _mark_defect(defects, entry, rel, "missing", f"{rel}: missing target")
+            continue
+        if not path.is_file():
+            _mark_defect(
+                defects, entry, rel, "not_file", f"{rel}: target is not a regular file"
+            )
+            continue
+        try:
+            size = path.stat().st_size
+            sha = _sha256_file(path)
+        except OSError as exc:
+            _mark_defect(
+                defects,
+                entry,
+                rel,
+                "unreadable",
+                f"{rel}: unreadable: {_short(exc)}",
+            )
+            continue
+        entry["sha256"] = sha
+        if baseline is not None:
+            entry["changed"] = baseline.get(rel) != sha
+            if not entry["changed"]:
+                _mark_defect(
+                    defects, entry, rel, "unchanged", f"{rel}: unchanged starter"
+                )
+        if size == 0:
+            _mark_defect(defects, entry, rel, "empty", f"{rel}: empty content")
+            continue
+        kind = _kind_for(path)
+        xlsx_info: dict[str, Any] | None = None
+        if kind == "xlsx":
+            xlsx_info, problem = _inspect_xlsx(path)
+            if problem is not None:
+                _mark_defect(
+                    defects,
+                    entry,
+                    rel,
+                    "unparseable",
+                    f"{rel}: unparseable xlsx: {problem}",
+                )
+            elif not xlsx_info["nonempty"]:
+                _mark_defect(defects, entry, rel, "empty", f"{rel}: empty content")
+        elif kind == "docx":
+            try:
+                parsed = _parse_docx(path, rel)
+            except Exception as exc:  # noqa: BLE001 - parser/library errors
+                _mark_defect(
+                    defects,
+                    entry,
+                    rel,
+                    "unparseable",
+                    f"{rel}: unparseable docx: {_short(exc)}",
+                )
+            else:
+                if not (parsed.rules or parsed.tables):
+                    _mark_defect(defects, entry, rel, "empty", f"{rel}: empty content")
+        elif kind == "text":
+            try:
+                data, text_truncated = _read_capped(path, MAX_TEXT_BYTES)
+                content = data.decode("utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                _mark_defect(
+                    defects,
+                    entry,
+                    rel,
+                    "unparseable",
+                    f"{rel}: unparseable text: {_short(exc)}",
+                )
+            else:
+                if text_truncated:
+                    _warn(
+                        warnings,
+                        f"{rel}: text truncated at {MAX_TEXT_BYTES} bytes",
+                    )
+                if not content.strip():
+                    _mark_defect(defects, entry, rel, "empty", f"{rel}: empty content")
+                elif path.suffix.lower() == ".json":
+                    try:
+                        json.loads(content, parse_constant=_reject_json_constant)
+                    except ValueError as exc:
+                        _mark_defect(
+                            defects,
+                            entry,
+                            rel,
+                            "unparseable",
+                            f"{rel}: unparseable json: {_short(exc)}",
+                        )
+        elif kind in ("pdf", "dxf", "ifc"):
+            try:
+                _parse_file(path, rel, kind)
+            except Exception as exc:  # noqa: BLE001 - parser/library errors
+                _mark_defect(
+                    defects,
+                    entry,
+                    rel,
+                    "unparseable",
+                    f"{rel}: unparseable {kind}: {_short(exc)}",
+                )
+        if kind == "xlsx" and xlsx_info and entry["status"] == "ok":
+            if xlsx_info["has_formulas"]:
+                recalculated = _recalculate_xlsx(path, rel, soffice)
+                for message in recalculated["warnings"]:
+                    _warn(warnings, message)
+                if recalculated["status"] == "replaced":
+                    entry["sha256"] = recalculated["sha256"]
+                    entry["changed"] = True
+                    xlsx_info["errors"] = []
+                    xlsx_info["unknown"] = []
+                elif recalculated["status"] == "errors":
+                    for problem in recalculated["errors"][:MAX_FORMULA_ISSUES]:
+                        _mark_defect(
+                            defects,
+                            entry,
+                            rel,
+                            "formula_error",
+                            f"{rel}: formula error {problem}",
+                        )
+                    xlsx_info["errors"] = []
+                    xlsx_info["unknown"] = []
+            if entry["status"] == "ok":
+                for problem in xlsx_info["errors"][:MAX_FORMULA_ISSUES]:
+                    _mark_defect(
+                        defects,
+                        entry,
+                        rel,
+                        "formula_error",
+                        f"{rel}: formula error {problem}",
+                    )
+            for cell in xlsx_info["unknown"][:MAX_FORMULA_ISSUES]:
+                _warn(warnings, f"{rel}: unknown cached value at {cell}")
+
+    return _fit_file_gate(
+        {
+            "pass": not defects and bool(targets),
+            "targets": targets,
+            "warnings": warnings,
+            "defects": defects,
+            "truncated": False,
+        }
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1687,6 +2409,13 @@ def main(argv: list[str] | None = None) -> int:
     lock_command.add_argument("register", nargs="?", default=None)
     lock_command.add_argument("--app-root", default=str(APP_ROOT))
     lock_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
+    gate_command = commands.add_parser(
+        "file_gate", help="verify deliverables against instruction and baseline"
+    )
+    gate_command.add_argument("--instruction-file", required=True)
+    gate_command.add_argument("--source", default=str(APP_ROOT))
+    gate_command.add_argument("--tools-dir", default=str(TOOLS_DIR))
+    gate_command.add_argument("--mcp-evidence", default=None)
     args = parser.parse_args(argv)
     try:
         if args.command == "render_crop":
@@ -1704,6 +2433,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "lock-register":
             view = lock_register(args.register, args.tools_dir, args.app_root)
+        elif args.command == "file_gate":
+            view = file_gate(
+                args.instruction_file,
+                args.source,
+                args.tools_dir,
+                args.mcp_evidence,
+            )
         elif args.snapshot_command == "save":
             view = snapshot_save(
                 args.label, args.source, args.tools_dir, args.snapshots_dir
